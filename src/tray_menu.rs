@@ -141,7 +141,7 @@ fn items(state: &State) -> Vec<Item> {
         })
         .collect::<Vec<_>>();
     let mut result = vec![
-        Item::action("Open SwiMon", TrayEvent::Show, true),
+        Item::action("Open DisVantage", TrayEvent::Show, true),
         Item {
             label: "Profiles".into(),
             event: None,
@@ -423,6 +423,64 @@ impl Menu {
     }
 }
 
+fn anchor(point: &mut POINT, work: RECT, gap: i32) -> u32 {
+    let mut flags = TPM_WORKAREA;
+    if point.y >= work.bottom - gap {
+        point.y = work.bottom - gap;
+        flags |= TPM_BOTTOMALIGN;
+    } else if point.y < work.top + gap {
+        point.y = work.top + gap;
+    }
+    if point.x >= work.right - gap {
+        point.x = work.right - gap;
+        flags |= TPM_RIGHTALIGN;
+    } else if point.x < work.left + gap {
+        point.x = work.left + gap;
+    }
+    flags
+}
+
+fn popup_position(point: &mut POINT, gap: i32) -> u32 {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Query only the monitor and window underneath this tray click.
+    unsafe {
+        let monitor = MonitorFromPoint(*point, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return TPM_WORKAREA;
+        }
+        let mut work = info.rcWork;
+        // Auto-hide may leave the visible taskbar inside the work area.
+        let bar = GetAncestor(WindowFromPoint(*point), GA_ROOT);
+        let mut class = [0u16; 64];
+        let mut bounds = RECT::default();
+        let len = GetClassNameW(bar, class.as_mut_ptr(), class.len() as i32);
+        if len > 0
+            && matches!(
+                String::from_utf16_lossy(&class[..len as usize]).as_str(),
+                "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            )
+            && GetWindowRect(bar, &mut bounds) != 0
+        {
+            let screen = info.rcMonitor;
+            if bounds.right - bounds.left > bounds.bottom - bounds.top {
+                if bounds.top - screen.top < screen.bottom - bounds.bottom {
+                    work.top = work.top.max(bounds.bottom);
+                } else {
+                    work.bottom = work.bottom.min(bounds.top);
+                }
+            } else if bounds.left - screen.left < screen.right - bounds.right {
+                work.left = work.left.max(bounds.right);
+            } else {
+                work.right = work.right.min(bounds.left);
+            }
+        }
+        anchor(point, work, gap)
+    }
+}
+
 pub fn show(hwnd: HWND) -> AppResult<Option<TrayEvent>> {
     let state = STATE
         .lock()
@@ -450,11 +508,12 @@ pub fn show(hwnd: HWND) -> AppResult<Option<TrayEvent>> {
         );
     }
     let menu = Menu::new(hwnd, &state)?;
+    let placement = popup_position(&mut point, (menu.dpi / 12) as i32);
     let choice = unsafe {
         SetForegroundWindow(hwnd);
         let choice = TrackPopupMenu(
             menu.root,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | placement,
             point.x,
             point.y,
             0,
@@ -611,6 +670,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn menu_respects_taskbars_on_all_edges_and_negative_coordinates() {
+        let work = RECT {
+            left: -1920,
+            top: -100,
+            right: 0,
+            bottom: 940,
+        };
+        for (x, y, px, py, flags) in [
+            (-25, 960, -25, 928, TPM_BOTTOMALIGN),
+            (-25, -120, -25, -88, 0),
+            (-1930, 250, -1908, 250, 0),
+            (12, 250, -12, 250, TPM_RIGHTALIGN),
+            (-1, 942, -12, 928, TPM_RIGHTALIGN | TPM_BOTTOMALIGN),
+            (-500, 250, -500, 250, 0),
+        ] {
+            let mut point = POINT { x, y };
+            assert_eq!(anchor(&mut point, work, 12), TPM_WORKAREA | flags);
+            assert_eq!((point.x, point.y), (px, py));
+        }
+    }
+
+    #[test]
     fn native_command_icons_exist_even_for_disabled_actions() {
         let mut state = State::default();
         state.settings.profiles.push(Profile {
@@ -702,7 +783,7 @@ mod tests {
             assert_ne!(unsafe { GetMenuItemInfoW(menu.root, 0, 1, &mut info) }, 0);
             assert_eq!(
                 String::from_utf16(&text[..info.cch as usize]).unwrap(),
-                "Open SwiMon"
+                "Open DisVantage"
             );
             let mut measurement = MEASUREITEMSTRUCT {
                 CtlType: ODT_MENU,

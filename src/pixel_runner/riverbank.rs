@@ -297,13 +297,31 @@ impl Scene {
             }
         };
         quad(land, land);
-        // Reuse the breeze's lead and lag for two bands of reflected light.
-        // Draw from the same atlas before the reeds; leave calm frames cached.
-        for (y, bend) in [(21., bends[0]), (25., bends[1])] {
-            let dx = (bend * 0.45).round();
-            if dx != 0. && w >= 96. {
-                let source = rect((-dx).max(0.), y, w - dx.abs(), 4.);
-                quad(source, source.translate(vec2(dx, 0.)));
+        // Shear individual scanlines as the breeze travels across the river.
+        // Reuse the atlas for short wave crests, keeping calm frames cached.
+        if w >= 96. && bends.iter().any(|b| b.abs() >= 0.5) {
+            let [lead, lag] = bends;
+            for (row, speed) in [0.45, 1.2, -0.6, 1.6, 0.45, -0.7, 1.1]
+                .into_iter()
+                .enumerate()
+            {
+                let bend = if row < 4 { lead } else { lag };
+                let dx = (bend * speed).round();
+                if dx != 0. {
+                    let source = rect((-dx).max(0.), 21. + row as f32, w - dx.abs(), 1.);
+                    quad(source, source.translate(vec2(dx, 0.)));
+                }
+            }
+            let light = (w * if self.dark { 0.68 } else { 0.72 }).round();
+            for (i, x) in (12..self.width - 16).step_by(37).enumerate() {
+                let t = x as f32 / w;
+                let wind = lead * (1. - t) + lag * t;
+                let len = (wind.abs() * 1.5 - (i % 3) as f32).round().min(7.);
+                if len > 0. {
+                    let x = x as f32 + (wind * 2.).round();
+                    let y = [26., 22., 28., 24.][i % 4];
+                    quad(rect(light - 4., 23., len, 1.), rect(x, y, len, 1.));
+                }
             }
         }
         let left = (w * 0.05).round().clamp(12., 19.) - 12.;
@@ -643,8 +661,20 @@ mod tests {
                 for y in 0..HEIGHT {
                     for x in 0..width {
                         if (21..29).contains(&y) && (40..width - 48).contains(&x) {
-                            let shift = if y < 25 { 1 } else { 2 };
-                            assert_eq!(flexed[(x, y)], rest[(x - shift, y)]);
+                            let shift = [1, 4, -2, 5, 2, -3, 5, 0][y - 21];
+                            let crest =
+                                (12..width - 16).step_by(37).enumerate().any(|(i, start)| {
+                                    let wind = 3. + 1.2 * start as f32 / width as f32;
+                                    let left = start + (wind * 2.).round() as usize;
+                                    let len = (wind * 1.5 - (i % 3) as f32).round() as usize;
+                                    y == [26, 22, 28, 24][i % 4] && (left..left + len).contains(&x)
+                                });
+                            let expected = if crest {
+                                c.glints[0]
+                            } else {
+                                rest[(x.checked_add_signed(-shift).unwrap(), y)]
+                            };
+                            assert_eq!(flexed[(x, y)], expected);
                             continue;
                         }
                         if rest[(x, y)] != flexed[(x, y)] {
@@ -660,7 +690,11 @@ mod tests {
                 let texture = TextureId::Managed(1);
                 let lane = Rect::from_min_size(pos2(3., 9.), vec2(2. * width as f32, 72.));
                 assert_eq!(scene.mesh(texture, lane, [0.; 2]).indices.len(), 3 * 6);
-                assert!(scene.mesh(texture, lane, [3., 4.2]).indices.len() <= 14 * 6);
+                // Seven moving rows and at most one crest per 37 pixels.
+                assert!(
+                    scene.mesh(texture, lane, [3., 4.2]).indices.len()
+                        <= (19 + width.div_ceil(37)) * 6
+                );
             }
         }
         for width in [1, 25, 95, 96] {
@@ -680,6 +714,13 @@ mod tests {
             let calm = raster(scene, [0.; 2]);
             let leading = raster(scene, [3., 0.]);
             let recoil = raster(scene, [-3., -4.2]);
+            let gust = raster(scene, [3., 4.2]);
+            for y in [22, 23, 24, 26, 27, 28] {
+                assert!(
+                    (40..280).any(|x| gust[(x, y)] != calm[(x, y)]),
+                    "still row {y}"
+                );
+            }
             let light = if dark { 218 } else { 230 };
             assert_eq!(leading[(light + 2, 21)], calm[(light + 1, 21)]);
             assert_ne!(leading[(light + 2, 21)], calm[(light + 2, 21)]);
@@ -786,6 +827,26 @@ mod tests {
     #[test]
     #[ignore = "writes a local contact sheet for visual review"]
     fn render_riverbank_preview() {
+        std::fs::create_dir_all(".build").unwrap();
+        render_sheet(None)
+            .save(".build/riverbank-review.png")
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "writes local frames for river motion review"]
+    fn render_breeze_preview() {
+        std::fs::create_dir_all(".build/breeze").unwrap();
+        let mut wind = Breeze::default();
+        for n in 0..80 {
+            let bends = wind.advance(0.1, true);
+            render_sheet(Some((bends, n as f32 * 0.1)))
+                .save(format!(".build/breeze/{n:02}.png"))
+                .unwrap();
+        }
+    }
+
+    fn render_sheet(motion: Option<([f32; 2], f32)>) -> image::RgbaImage {
         const WIDTH: usize = 320;
         let mut sheet = image::RgbaImage::new((WIDTH * 2) as u32, (HEIGHT * 8) as u32);
         for (n, (dark, bends)) in [
@@ -797,13 +858,27 @@ mod tests {
         .into_iter()
         .enumerate()
         {
+            let (bends, time) = motion.unwrap_or((bends, 2.));
             let scene = raster(Scene { width: WIDTH, dark }, bends);
             let ctx = egui::Context::default();
             let out = ctx.run_ui(Default::default(), |ui| {
+                super::super::wildlife::background(
+                    ui.painter(),
+                    Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2((WIDTH * 2) as f32, (HEIGHT * 2) as f32),
+                    ),
+                    match n {
+                        0 | 2 => 7. + time,
+                        1 => 28. + time,
+                        _ => 42. + 29. + time,
+                    },
+                    dark,
+                );
                 super::super::draw_scene(
                     ui.painter(),
                     pos2(238., 20.),
-                    true,
+                    n % 2 == 0,
                     false,
                     super::super::Mood::Content,
                     None,
@@ -833,7 +908,6 @@ mod tests {
             }
             out.drop_without_applying_deltas();
         }
-        std::fs::create_dir_all(".build").unwrap();
-        sheet.save(".build/riverbank-review.png").unwrap();
+        sheet
     }
 }

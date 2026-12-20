@@ -1,6 +1,6 @@
 # Reporting a security issue
 
-Please [report a vulnerability privately](https://github.com/cantwalkwontrun/SwiMon/security/advisories/new)
+Please [report a vulnerability privately](https://github.com/cantwalkwontrun/DisVantage/security/advisories/new)
 instead of posting details in a public issue or pull request.
 
 Include the app version, Windows version, steps to reproduce and the impact
@@ -11,11 +11,11 @@ or logs. Do not attach your settings folder or unedited diagnostic exports.
 ## Checking a download
 
 Download the Windows executable and `SHA256SUMS.txt` from the
-[same GitHub release](https://github.com/cantwalkwontrun/SwiMon/releases/latest).
+[same GitHub release](https://github.com/cantwalkwontrun/DisVantage/releases/latest).
 In PowerShell, open the download folder and run:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\SwiMon.exe
+Get-FileHash -Algorithm SHA256 -LiteralPath .\DisVantage.exe
 ```
 
 For older releases, use `MonitorSwitcher.exe` instead. Compare the full hash

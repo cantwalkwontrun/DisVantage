@@ -41,7 +41,7 @@ mod tests {
     #[test]
     fn linked_icon_loads_at_native_tray_sizes() {
         for size in [16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 128] {
-            let icon = TrayIcon::at_size(size).expect("embedded SwiMon icon");
+            let icon = TrayIcon::at_size(size).expect("embedded DisVantage icon");
             let mut info = ICONINFO::default();
             let mut bitmap = BITMAP::default();
             // SAFETY: GetIconInfo copies the two bitmaps for the caller to own.

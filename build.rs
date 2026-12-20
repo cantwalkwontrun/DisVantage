@@ -3,13 +3,13 @@ fn main() {
     winresource::WindowsResource::new()
         .set_icon("assets/app.ico")
         .set_language(0x0809)
-        .set("FileDescription", "SwiMon")
-        .set("InternalName", "SwiMon")
-        .set("OriginalFilename", "SwiMon.exe")
-        .set("ProductName", "SwiMon")
+        .set("FileDescription", "DisVantage")
+        .set("InternalName", "DisVantage")
+        .set("OriginalFilename", "DisVantage.exe")
+        .set("ProductName", "DisVantage")
         .set(
             "LegalCopyright",
-            "Copyright © 2026 SwiMon contributors; GPL-3.0-only",
+            "Copyright © 2026 DisVantage contributors; GPL-3.0-only",
         )
         .compile()
         .expect("Unable to embed the Windows application resources");

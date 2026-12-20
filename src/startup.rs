@@ -4,7 +4,7 @@ use std::{path::Path, ptr};
 use windows_sys::{Win32::System::Registry::*, core::w};
 
 const RUN: windows_sys::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const VALUE: windows_sys::core::PCWSTR = w!("SwiMon");
+const VALUE: windows_sys::core::PCWSTR = w!("DisVantage");
 
 // Test-thread fixtures keep Settings-page integration tests away from the real registry.
 #[cfg(test)]
@@ -214,7 +214,7 @@ fn plan(existing: Option<&str>, expected: &str, enabled: bool) -> AppResult<Opti
                 .trim()
                 .eq_ignore_ascii_case(expected.trim_matches('"'))
     }) {
-        return Err("Windows startup points to another SwiMon copy. Its entry was preserved; update that registration before saving this setting.".into());
+        return Err("Windows startup points to another DisVantage copy. Its entry was preserved; update that registration before saving this setting.".into());
     }
     Ok(enabled.then(|| expected.to_owned()))
 }
@@ -278,8 +278,8 @@ mod tests {
     #[test]
     fn rollback_restores_only_when_the_registration_still_matches() {
         use std::cell::RefCell;
-        let expected = r#""C:\Example\SwiMon.exe""#;
-        let other = r#""C:\Other\SwiMon.exe""#;
+        let expected = r#""C:\Example\DisVantage.exe""#;
+        let other = r#""C:\Other\DisVantage.exe""#;
         for intervening_write in [false, true] {
             let entry = RefCell::new(None);
             let error = save_with(
@@ -312,8 +312,8 @@ mod tests {
     #[test]
     fn quotes_paths_with_spaces_and_rejects_invalid_commands() {
         assert_eq!(
-            command(Path::new(r"C:\Program Files\SwiMon\SwiMon.exe")).unwrap(),
-            r#""C:\Program Files\SwiMon\SwiMon.exe""#
+            command(Path::new(r"C:\Program Files\DisVantage\DisVantage.exe")).unwrap(),
+            r#""C:\Program Files\DisVantage\DisVantage.exe""#
         );
         assert!(command(Path::new("relative.exe")).is_err());
         assert!(command(Path::new(r"C:\App\startup.cmd")).is_err());
@@ -321,11 +321,11 @@ mod tests {
     }
     #[test]
     fn registration_targets_only_the_current_app() {
-        let expected = r#""C:\Apps\SwiMon.exe""#;
+        let expected = r#""C:\Apps\DisVantage.exe""#;
         assert_eq!(plan(None, expected, true).unwrap(), Some(expected.into()));
         assert_eq!(plan(Some(expected), expected, false).unwrap(), None);
         assert_eq!(plan(None, expected, false).unwrap(), None);
-        assert!(plan(Some(r#""C:\Other\SwiMon.exe""#), expected, true).is_err());
-        assert!(plan(Some(r#""C:\Other\SwiMon.exe""#), expected, false).is_err());
+        assert!(plan(Some(r#""C:\Other\DisVantage.exe""#), expected, true).is_err());
+        assert!(plan(Some(r#""C:\Other\DisVantage.exe""#), expected, false).is_err());
     }
 }

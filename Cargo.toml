@@ -5,11 +5,11 @@ edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-only"
 publish = false
-description = "SwiMon — native Windows monitor profiles in one executable"
+description = "Manage Windows monitor profiles with DisVantage"
 build = "build.rs"
 
 [[bin]]
-name = "SwiMon"
+name = "DisVantage"
 path = "src/main.rs"
 
 [dependencies]

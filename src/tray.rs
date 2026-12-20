@@ -102,7 +102,7 @@ fn icon_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
         hIcon: icon,
         ..Default::default()
     };
-    let tip: Vec<_> = "SwiMon".encode_utf16().collect();
+    let tip: Vec<_> = "DisVantage".encode_utf16().collect();
     data.szTip[..tip.len()].copy_from_slice(&tip);
     data
 }
@@ -268,7 +268,7 @@ impl Registration {
             TrayStatus::Restored
         } else {
             TrayStatus::Unavailable(
-                "The notification-area icon is unavailable. The window will remain open while registration is retried for up to three minutes. Restart SwiMon if the icon does not return."
+                "The notification-area icon is unavailable. The window will remain open while registration is retried for up to three minutes. Restart DisVantage if the icon does not return."
                     .into(),
             )
         })
@@ -316,14 +316,14 @@ impl Tray {
             let class = WNDCLASSW {
                 lpfnWndProc: Some(proc),
                 hInstance: module,
-                lpszClassName: w!("SwiMonTray"),
+                lpszClassName: w!("DisVantageTray"),
                 ..Default::default()
             };
             RegisterClassW(&class);
             let hwnd = CreateWindowExW(
                 0,
                 class.lpszClassName,
-                w!("SwiMon"),
+                w!("DisVantage"),
                 0,
                 0,
                 0,
@@ -437,11 +437,13 @@ impl Instance {
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(handle);
-                let window = FindWindowW(w!("SwiMonTray"), w!("SwiMon"));
+                let window = FindWindowW(w!("DisVantageTray"), w!("DisVantage"));
                 if !window.is_null() && PostMessageW(window, SHOW, 0, 0) != 0 {
                     return Ok(None);
                 }
-                return Err("SwiMon is already running. Open its notification-area icon.".into());
+                return Err(
+                    "DisVantage is already running. Open its notification-area icon.".into(),
+                );
             }
             Ok(Some(Self(handle)))
         }

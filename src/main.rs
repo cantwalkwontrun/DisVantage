@@ -2509,7 +2509,7 @@ impl Application {
         ui.separator();
         ui.label(
             RichText::new(concat!(
-                "SwiMon ",
+                "DisVantage ",
                 env!("CARGO_PKG_VERSION"),
                 " · Windows x64"
             ))
@@ -2517,10 +2517,10 @@ impl Application {
         );
         ui.hyperlink_to(
             "Source repository",
-            "https://github.com/cantwalkwontrun/SwiMon",
+            "https://github.com/cantwalkwontrun/DisVantage",
         );
         ui.collapsing("Open-source licences", |ui| {
-            ui.label("GPL-3.0-only · Copyright © 2026 SwiMon contributors");
+            ui.label("GPL-3.0-only · Copyright © 2026 DisVantage contributors");
             ui.label(
                 "The GPL and complete dependency licence bundle are embedded in this executable.",
             );
@@ -2766,7 +2766,7 @@ impl Application {
                 if self.settings.preferences.apply_on_start && self.settings.selected == name {
                     if let Some(next) = self.settings.profiles.iter().find(|p| p.name != name) {
                         ui.label(format!(
-                            "SwiMon will try to apply ‘{}’ next time it starts.",
+                            "DisVantage will try to apply ‘{}’ next time it starts.",
                             next.name
                         ));
                     } else {
@@ -2989,7 +2989,7 @@ fn main() {
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("SwiMon")
+            .with_title("DisVantage")
             .with_inner_size([640.0, 760.0])
             .with_resizable(false)
             .with_maximize_button(false)
@@ -2998,7 +2998,7 @@ fn main() {
         ..Default::default()
     };
     if let Err(e) = eframe::run_native(
-        "SwiMon",
+        "DisVantage",
         options,
         Box::new(|cc| Ok(Box::new(Application::new(cc)))),
     ) {
@@ -3012,7 +3012,7 @@ fn show_error(message: &str) {
         windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
             std::ptr::null_mut(),
             text.as_ptr(),
-            windows_sys::core::w!("SwiMon"),
+            windows_sys::core::w!("DisVantage"),
             windows_sys::Win32::UI::WindowsAndMessaging::MB_OK
                 | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONWARNING,
         );

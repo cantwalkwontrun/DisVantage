@@ -1,6 +1,16 @@
 //! Riverbank poses share the existing idle clock and painter.
 use super::*;
 
+const LOOK_START: f32 = 3.9;
+const LOOK_END: f32 = 5.1;
+pub(super) const CYCLE: f32 = 84.;
+
+// Remove the stationary interval from the travel clock, even for frames
+// spanning the start or end of a look.
+fn travel_time(t: f32, start: f32, end: f32) -> f32 {
+    t - (t - start).clamp(0., end - start)
+}
+
 // Phase 0..1 travels right, 1..2 travels left. Pick the farther bank
 // once, then interpolate over the remaining time, independent of frame rate.
 pub(super) fn cross(mut phase: f32, a: Playing, dt: f32) -> f32 {
@@ -12,11 +22,19 @@ pub(super) fn cross(mut phase: f32, a: Playing, dt: f32) -> f32 {
     if a.elapsed == 0. && phase.fract() > 0.5 {
         phase = 2. - phase;
     }
-    let remaining = end - a.elapsed.max(start);
+    let clock = |t| {
+        if a.kind == Antic::Swim {
+            travel_time(t, LOOK_START, LOOK_END)
+        } else {
+            t
+        }
+    };
+    let now = clock(a.elapsed.max(start));
+    let remaining = clock(end) - now;
     if remaining <= 0.0001 {
         return phase;
     }
-    let step = (a.elapsed + dt - start.max(a.elapsed)).clamp(0., remaining);
+    let step = (clock(a.elapsed + dt) - now).clamp(0., remaining);
     let edge = phase.floor() + 1.;
     if remaining - step < 0.0001 {
         return edge % 2.;
@@ -28,46 +46,129 @@ fn block(p: &egui::Painter, at: Pos2, w: f32, h: f32, c: Color32) {
     p.rect_filled(Rect::from_min_size(at.round(), Vec2::new(w, h)), 0., c);
 }
 
-// Ears, eyes and nostrils sit above the water, with the bank hiding the body.
-fn swimmer(p: &egui::Painter, at: Pos2, size: f32, rise: f32, night: bool, beat: f32) {
-    let skin = if night {
-        Color32::from_rgb(112, 124, 159)
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum View {
+    Side(bool),
+    Turning(bool),
+    Front,
+}
+
+fn look(t: f32, start: f32, end: f32, right: bool) -> View {
+    let inside = (t - start).min(end - t);
+    if inside < 0. {
+        View::Side(right)
+    } else if inside < 0.22 {
+        View::Turning(right)
     } else {
-        HIPPO_BODY
+        View::Front
+    }
+}
+
+fn swimmer(
+    p: &egui::Painter,
+    at: Pos2,
+    distant: bool,
+    view: View,
+    rise: f32,
+    night: bool,
+    beat: f32,
+) {
+    let size = SCALE;
+    let (outline, skin, muzzle, light) = if night {
+        (
+            Color32::from_rgb(20, 24, 48),
+            Color32::from_rgb(141, 151, 195),
+            Color32::from_rgb(184, 157, 188),
+            Color32::from_rgb(202, 219, 255),
+        )
+    } else {
+        (
+            HIPPO_OUTLINE,
+            HIPPO_BODY,
+            Color32::from_rgb(208, 172, 186),
+            Color32::from_rgb(228, 229, 246),
+        )
     };
     let wake = if night {
         Color32::from_rgb(121, 157, 182)
     } else {
         Color32::from_rgb(190, 238, 226)
     };
-    let top = at.y - (rise * 10.).round() * size;
-    let rows = [
-        "..oo........oo..",
-        "..oso.oooo.oso..",
-        "...oooooooooo...",
-        "..osssssssssso..",
-        ".ossoossssoosso.",
-        ".osssssssssssso.",
-        "..oooooooooooo..",
-        ".ommmmmmmmmmmmo.",
-        ".ommoommmmoommo.",
-        ".ommmmmmmmmmmmo.",
-    ];
+    // A dedicated smaller sprite keeps the distant features on the pixel grid.
+    let rows: &[&str] = match view {
+        View::Side(_) => &[
+            ".....oo.........",
+            ".....osoooo.....",
+            ".....ohhssso....",
+            "....osssosso....",
+            "....ossssssoooo.",
+            "....osssoohmmmmo",
+            ".oooossommmmmomo",
+            "ohhssssommmmmmmo",
+            "ossssssoooooooo.",
+        ],
+        View::Turning(_) => &[
+            "..oo..........",
+            "..osooooooo...",
+            "...ohhssssso..",
+            "..ossosssoso..",
+            "..osssssssso..",
+            ".oossoooooooo.",
+            "osssomhhmmmmmo",
+            "osssomommmmomo",
+            ".oosommmmmmmo.",
+            "...ooooooooo..",
+        ],
+        View::Front if distant => &[
+            ".oo......oo.",
+            ".osooooooso.",
+            "..ohhsssso..",
+            ".osohsshoso.",
+            ".osssssssso.",
+            "..oooooooo..",
+            ".omhmmmmmmo.",
+            ".ommommommo.",
+            "..ommmmmmo..",
+            "...oooooo...",
+        ],
+        View::Front => &[
+            "..oo........oo..",
+            "..osooooooooso..",
+            "..oohhssssshoo..",
+            "..oshsssssssso..",
+            ".ossoossssoosso.",
+            ".osssssssssssso.",
+            ".ossoooooooosso.",
+            "..oomhhmmmmmoo..",
+            "..ommommmmommo..",
+            "..ommommmmommo..",
+            "..ommmmmmmmmmo..",
+            "...oooooooooo...",
+        ],
+    };
+    let half = rows[0].len() as f32 * 0.5;
+    let top = at.y - (rise * rows.len() as f32).round() * size;
     for (y, row) in rows.iter().enumerate() {
         let py = top + y as f32 * size;
         if py >= at.y {
             break;
         }
         for (x, ink) in row.bytes().enumerate() {
+            let x = if matches!(view, View::Side(false) | View::Turning(false)) {
+                row.len() - 1 - x
+            } else {
+                x
+            };
             let colour = match ink {
-                b'o' => HIPPO_OUTLINE,
+                b'o' => outline,
+                b'h' => light,
                 b's' => skin,
-                b'm' => Color32::from_rgb(175, 151, 172),
+                b'm' => muzzle,
                 _ => continue,
             };
             block(
                 p,
-                Pos2::new(at.x + (x as f32 - 8.) * size, py),
+                Pos2::new(at.x + (x as f32 - half) * size, py),
                 size,
                 size,
                 colour,
@@ -75,37 +176,64 @@ fn swimmer(p: &egui::Painter, at: Pos2, size: f32, rise: f32, night: bool, beat:
         }
     }
     for side in [-1., 1.] {
-        let x = side * (10. + (beat * 3.).sin() * 2.) - 3.;
-        block(p, at + Vec2::new(x * size, 0.), 6. * size, size, wake);
+        let x = side * (half + 2. + (beat * 3.).sin() * 1.5) - (half - 2.) / 2.;
+        block(
+            p,
+            at + Vec2::new(x * size, 0.),
+            (half - 2.) * size,
+            size,
+            wake,
+        );
     }
     block(
         p,
-        at + Vec2::new(-5. * size, 2. * size),
-        10. * size,
+        at + Vec2::new((3. - half) * size, 2. * size),
+        (2. * half - 6.) * size,
         size,
         wake,
     );
 }
 
 pub(super) fn background(p: &egui::Painter, lane: Rect, time: f32, night: bool) {
-    let (x, y, rise) = if (4. ..18.).contains(&time) {
-        let t = (time - 4.) / 14.;
+    let surface_first = time >= CYCLE / 2.;
+    let time = time % (CYCLE / 2.);
+    let mut rise = 0.94 + 0.05 * (time * 3.).sin();
+    let (x, y, view) = if (4. ..18.).contains(&time) {
+        let t = (travel_time(time, 9., 11.) - 4.) / 12.;
         (
-            lane.right() + 20. - (lane.width() + 40.) * t,
-            46.,
-            0.62 + 0.09 * (time * 3.).sin(),
+            lane.right() + 32. - (lane.width() + 64.) * t,
+            50.,
+            look(time, 9., 11., false),
         )
-    } else if (27. ..33.).contains(&time) {
-        let t = time - 27.;
+    } else if surface_first && (29. ..39.).contains(&time) {
+        rise *= (time - 29.).min(1.);
+        let x = lane.left() + lane.width() * 0.7;
+        let t = ((time - 35.) / 4.).max(0.);
         (
-            lane.left() + lane.width() * 0.7,
+            x + (lane.right() + 32. - x) * t,
             52.,
-            t.min(6. - t).min(1.) * (0.95 + 0.05 * (time * 4.).sin()),
+            look(time, 28., 35., true),
+        )
+    } else if !surface_first && (24. ..36.).contains(&time) {
+        rise *= (36. - time).min(1.);
+        let t = (time - 24.).min(7.) / 7.;
+        (
+            lane.left() - 32. + (lane.width() * 0.7 + 32.) * t,
+            52.,
+            look(time, 31., 37., true),
         )
     } else {
         return;
     };
-    swimmer(p, Pos2::new(x, lane.top() + y), 1., rise, night, time);
+    swimmer(
+        p,
+        Pos2::new(x, lane.top() + y),
+        true,
+        view,
+        rise,
+        night,
+        time,
+    );
 }
 
 pub(super) fn swim(
@@ -137,7 +265,8 @@ pub(super) fn swim(
         swimmer(
             p,
             centre,
-            2.,
+            false,
+            look(a.elapsed, LOOK_START, LOOK_END, right),
             0.94 + 0.06 * (a.elapsed * 4.).sin(),
             night,
             a.elapsed,
@@ -182,6 +311,22 @@ pub(super) fn wallow(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn swimming_pauses_during_turn_and_resumes_in_the_same_direction() {
+        for right in [false, true] {
+            assert_eq!(look(3., LOOK_START, LOOK_END, right), View::Side(right));
+            assert_eq!(look(4., LOOK_START, LOOK_END, right), View::Turning(right));
+            assert_eq!(look(4.5, LOOK_START, LOOK_END, right), View::Front);
+            assert_eq!(look(6., LOOK_START, LOOK_END, right), View::Side(right));
+            let phase = if right { 0.3 } else { 1.3 };
+            let swim = |elapsed| Playing {
+                kind: Antic::Swim,
+                elapsed,
+            };
+            assert_eq!(cross(phase, swim(4.2), 0.6), phase);
+            assert!(cross(phase, swim(5.), 0.3) > phase);
+        }
+    }
     #[test]
     fn crossing_reaches_far_side_and_stays_there_during_emergence() {
         for kind in [Antic::Gallop, Antic::Swim] {

@@ -2,27 +2,27 @@
 lang: en-GB
 ---
 
-# SwiMon
+<h1><img src="assets/app.svg" width="48" height="48" align="absmiddle" alt=""> DisVantage</h1>
 
 Switch named monitor profiles on 64-bit Windows 10 and Windows 11. The icon,
-licences, fallback fonts and application runtime are bundled in **SwiMon.exe**.
+licences, fallback fonts and application runtime are bundled in **DisVantage.exe**.
 The interface uses Windows' installed Segoe UI when available.
 No installer, .NET, WebView2 or external monitor utility is required. Windows
 supplies its standard libraries and your graphics driver.
 
 ## Download
 
-[**Download the latest Windows x64 release**](https://github.com/cantwalkwontrun/SwiMon/releases/latest)
+[**Download the latest Windows x64 release**](https://github.com/cantwalkwontrun/DisVantage/releases/latest)
 
-Under **Assets**, choose **SwiMon.exe** (**MonitorSwitcher.exe** on older
-releases). [Check the download against its SHA-256 checksum](SECURITY.md#checking-a-download).
+Under **Assets**, choose **DisVantage.exe**.
+[Check the download against its SHA-256 checksum](SECURITY.md#checking-a-download).
 
-Save the executable in a permanent folder and open it. There is nothing to
-install. To update, choose **Exit** from the old app's tray menu before replacing
-the executable. Closing its window alone normally leaves it running in the tray.
-Upgrading from Monitor Switcher? If you used **Start with Windows**, turn it
-off in the old app before exiting, then enable it in SwiMon. Both versions
-use `%APPDATA%\WorkMonitorSwitcher` for profiles and preferences.
+Save the executable in a permanent folder and open it. There is nothing to install.
+
+**Upgrading from an earlier name?** Turn off **Start with Windows** in the old
+app if enabled, then choose **Exit** from its tray menu. Open **DisVantage.exe**,
+update your shortcuts and re-enable startup if needed. Your existing profiles
+and preferences stay in `%APPDATA%\WorkMonitorSwitcher`.
 
 Builds are unsigned, so Windows may show
 a SmartScreen unknown publisher warning. Download only from this repository's
@@ -71,7 +71,7 @@ available in expanded monitor information for diagnosis.
 Closing the window normally hides it in the notification area; its menu can
 reopen the app or exit. Exit waits for an active display transaction to finish.
 Use **Turn off displays** to put the displays to sleep after a two-second
-countdown. Click **Cancel** or press **Esc** in SwiMon during the countdown to
+countdown. Click **Cancel** or press **Esc** in DisVantage during the countdown to
 stop it. After sleep, mouse or keyboard input wakes the displays without
 changing the monitor set.
 
@@ -97,7 +97,8 @@ countdown. Animation pauses in the tray and after display sleep until keyboard
 or mouse input reaches the window. While idle, it often jumps or grazes, sometimes
 bumps into a side and rarely catches cartoon fire. Smoking has a 45% chance
 per idle-event roll. The hippo can also wallow, gallop, swim, splash and
-shake off water. Smaller hippos occasionally surface in the river.
+shake off water. Smaller hippos swim across the river, pause to look towards
+you, then swim away or submerge. Ripples travel across the water during gusts.
 Toilet humour and the smoking-to-fire sequence are rarer. All antics are enabled with no off
 switch. They are visual only, use visible idle time, and yield to app reactions.
 The tray menu also provides **Turn off all displays** for the same sleep action.
@@ -172,7 +173,7 @@ application itself does not perform this query.
 Read-only hardware inspection, without importing settings or changing displays:
 
 ```powershell
-.\dist\SwiMon.exe --inspect --output .\.build\monitor-inspection.json
+.\dist\DisVantage.exe --inspect --output .\.build\monitor-inspection.json
 ```
 
 No display changes are executed by the automated tests. Actual switching,
@@ -192,7 +193,7 @@ preserved: an older app will not replace them with its older backup.
 
 ## Licence and unsigned builds
 
-GPL-3.0-only. Copyright © 2026 SwiMon contributors.
+GPL-3.0-only. Copyright © 2026 DisVantage contributors.
 Third-party licences and the GPL are
 embedded and available in Settings. The native backend uses Windows display
 APIs directly and can import compatible native profiles from earlier versions.

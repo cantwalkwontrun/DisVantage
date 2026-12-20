@@ -287,7 +287,7 @@ impl Runner {
             old_direction != (self.phase < 1.0),
         );
         if motion && !talking && mood == Mood::Content {
-            self.river_time = (self.river_time + elapsed) % 42.;
+            self.river_time = (self.river_time + elapsed) % wildlife::CYCLE;
             if let Some(a) = before {
                 self.phase = wildlife::cross(self.phase, a, elapsed);
             }
@@ -718,9 +718,12 @@ fn draw_scaled(
         pixel(x, 17.0, 4.0, 7.0 - lift, HIPPO_OUTLINE);
         pixel(x + 1.0, 17.0, 2.0, 6.0 - lift, HIPPO_BODY);
     }
+    // A short, fine tail hangs from the rump and flicks on the back step.
+    pixel(3., 10., 2., 1., HIPPO_OUTLINE);
+    pixel(2., 11., 1., 1., HIPPO_OUTLINE);
+    pixel(1., 12., 1., 3. - back_lift, HIPPO_OUTLINE);
+    pixel(1. - back_lift, 15. - back_lift, 1., 1., HIPPO_OUTLINE);
     for (x, y, w, h) in [
-        (1.0, 12.0, 4.0, 2.0),
-        (1.0 - back_lift, 13.0 - back_lift, 2.0, 3.0), // short tail
         (3.0, 11.0, 4.0, 7.0),
         (4.0, 9.0, 5.0, 11.0),
         (6.0, 7.0, 16.0, 14.0),
@@ -728,8 +731,7 @@ fn draw_scaled(
         (18.0, 8.0, 8.0, 13.0),
         (22.0, 7.0, 7.0, 13.0), // neck
         (24.0, 5.0, 9.0, 11.0),
-        (26.0, 3.0, 3.0, 4.0), // rounded ear
-        (30.0, 4.0, 2.0, 3.0),
+        (27.0, 4.0, 4.0, 2.0), // crown
     ] {
         pixel(x, y, w, h, HIPPO_OUTLINE);
     }
@@ -741,14 +743,18 @@ fn draw_scaled(
         (19.0, 9.0, 6.0, 11.0),
         (23.0, 8.0, 5.0, 11.0),
         (25.0, 6.0, 7.0, 9.0),
-        (27.0, 4.0, 1.0, 2.0),
     ] {
         pixel(x, y, w, h, HIPPO_BODY);
     }
     pixel(7.0, 18.0, 2.0, 2.0, shade);
     pixel(9.0, 19.0, 14.0, 1.0, shade);
     pixel(11.0, 8.0, 6.0, 1.0, highlight);
-    pixel(27.0, 4.0, 1.0, 1.0, pink);
+    // Only the near ear is visible in profile. A single muted inner pixel
+    // leaves the outer cup the same colour as the head.
+    pixel(24., 4., 2., 4., HIPPO_OUTLINE);
+    pixel(23., 5., 4., 2., HIPPO_OUTLINE);
+    pixel(24., 5., 2., 1., HIPPO_BODY);
+    pixel(25., 6., 1., 1., Color32::from_rgb(167, 141, 152));
 
     for (x, joint, sides, lift) in [
         (9.0 + swing, 18.0, 21.0, back_lift),
