@@ -131,7 +131,41 @@ Profiles, preferences and diagnostics are stored locally in
 `%APPDATA%\WorkMonitorSwitcher`. Compatible profiles from earlier versions can
 be imported on first launch. **Start with Windows** in Settings registers this
 executable for your Windows account when you save; unticking it removes that
-registration. There is currently no automatic update downloader.
+registration.
+
+## Updates
+
+Choose **Check for updates** in Settings or the notification-area menu. To
+check once a day while DisVantage is running, tick **Check GitHub daily for
+updates** and save your settings. This is off by default. A check requests the
+latest public release from GitHub using Windows HTTPS. It sends no profiles,
+monitor details or location. GitHub receives normal network request information.
+The last check time is kept locally. A check while hidden leaves the window hidden.
+
+For a newer stable version, **What’s new** shows the versions and release notes.
+Choose **Later** to dismiss it or **Install update** to download the executable
+from the official GitHub release. Save any pending settings first. Installation
+requires write access to the application folder. DisVantage checks the size and
+SHA-256 digest against GitHub’s release metadata and keeps the previous
+executable as a versioned `.bak` file alongside the app. The app restarts without
+applying a startup profile on that launch. Use **Release notes** for the full
+GitHub release.
+
+To allow unattended installation, enable daily checks, select **Install updates
+automatically when idle in the tray** and save. Both options default to off.
+Only a scheduled check can trigger automatic installation. The app must be
+hidden in the notification area with no pending display operation, unresolved
+display error, dialogue or unsaved settings. The updated app returns to the
+tray if its icon is available. Manual checks always give you the choice.
+**Later** dismisses the offer until the next check. Only newer stable version
+numbers are eligible, so a rebuilt asset under the same tag cannot replace a
+local build.
+
+If the replacement cannot be launched, DisVantage attempts to restore the
+previous executable. For manual recovery after a later startup failure, close
+DisVantage, keep a copy of the failed build and restore the backup under the
+original executable name. Check settings format compatibility below. Release
+digests verify file integrity against GitHub. Builds remain unsigned.
 
 The app reads older version 1 settings without overwriting them just by opening
 the app. Saving changes writes version 2 settings. Older builds cannot read this

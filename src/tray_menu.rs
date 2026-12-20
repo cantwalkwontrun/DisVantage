@@ -24,6 +24,7 @@ pub struct State {
     pub primary: Option<String>,
     pub reliable: bool,
     pub busy: bool,
+    pub checking_updates: bool,
     pub modal_active: bool,
     pub storage_ok: bool,
     pub can_apply: bool,
@@ -85,6 +86,7 @@ impl Item {
                 Preference::ConfirmDisabling => 0xe7ba,
                 Preference::ApplyOnStart => 0xe768,
             },
+            Some(TrayEvent::CheckUpdates) => 0xe896,
             Some(TrayEvent::Exit) => 0xe8bb,
             Some(TrayEvent::Failure(_)) => return None,
         })
@@ -209,6 +211,11 @@ fn items(state: &State) -> Vec<Item> {
         result.push(Item::action(label, TrayEvent::Toggle(preference), enabled).checked(checked));
     }
     result.push(Item::separator());
+    result.push(Item::action(
+        "Check for updates…",
+        TrayEvent::CheckUpdates,
+        !state.modal_active && !state.checking_updates,
+    ));
     result.push(Item::action("Exit", TrayEvent::Exit, true));
     result
 }
@@ -423,7 +430,10 @@ impl Menu {
     }
 }
 
-fn anchor(point: &mut POINT, work: RECT, gap: i32) -> u32 {
+fn anchor(point: &mut POINT, work: RECT) -> u32 {
+    // The native window includes one clipped border pixel on each edge.
+    const VISIBLE_GAP_PX: i32 = 7;
+    let gap = VISIBLE_GAP_PX - 1;
     let mut flags = TPM_WORKAREA;
     if point.y >= work.bottom - gap {
         point.y = work.bottom - gap;
@@ -440,7 +450,7 @@ fn anchor(point: &mut POINT, work: RECT, gap: i32) -> u32 {
     flags
 }
 
-fn popup_position(point: &mut POINT, gap: i32) -> u32 {
+fn popup_position(point: &mut POINT) -> u32 {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -477,8 +487,50 @@ fn popup_position(point: &mut POINT, gap: i32) -> u32 {
                 work.right = work.right.min(bounds.left);
             }
         }
-        anchor(point, work, gap)
+        anchor(point, work)
     }
+}
+
+// TrackPopupMenu creates a separate system menu window (class atom 0x8000)
+// for each level. Restrict styling to this tray thread while tracking.
+unsafe extern "system" fn popup_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 && lp != 0 {
+            let msg = &*(lp as *const CWPSTRUCT);
+            if msg.message == WM_WINDOWPOSCHANGED
+                && msg.lParam != 0
+                && GetClassLongPtrW(msg.hwnd, GCW_ATOM) == 0x8000
+            {
+                let pos = &*(msg.lParam as *const WINDOWPOS);
+                // SetWindowRgn sends another position change without resizing.
+                if pos.flags & SWP_NOSIZE == 0 || pos.flags & SWP_SHOWWINDOW != 0 {
+                    let mut rect = RECT::default();
+                    if GetWindowRect(msg.hwnd, &mut rect) != 0 {
+                        let region = popup_region(
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                            GetDpiForWindow(msg.hwnd),
+                        );
+                        // Windows owns the region only on success.
+                        if !region.is_null() && SetWindowRgn(msg.hwnd, region, 1) == 0 {
+                            DeleteObject(region);
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(ptr::null_mut(), code, wp, lp)
+    }
+}
+
+fn popup_region(width: i32, height: i32, dpi: u32) -> HRGN {
+    if width <= 2 || height <= 2 {
+        return ptr::null_mut();
+    }
+    // Clip the single physical pixel Windows paints around the menu.
+    // GDI already omits the far edge. Only the corner radius scales with DPI.
+    let diameter = (20 * dpi.max(96) / 96) as i32;
+    unsafe { CreateRoundRectRgn(1, 1, width, height, diameter, diameter) }
 }
 
 pub fn show(hwnd: HWND) -> AppResult<Option<TrayEvent>> {
@@ -508,9 +560,15 @@ pub fn show(hwnd: HWND) -> AppResult<Option<TrayEvent>> {
         );
     }
     let menu = Menu::new(hwnd, &state)?;
-    let placement = popup_position(&mut point, (menu.dpi / 12) as i32);
+    let placement = popup_position(&mut point);
     let choice = unsafe {
         SetForegroundWindow(hwnd);
+        let hook = SetWindowsHookExW(
+            WH_CALLWNDPROC,
+            Some(popup_hook),
+            ptr::null_mut(),
+            windows_sys::Win32::System::Threading::GetCurrentThreadId(),
+        );
         let choice = TrackPopupMenu(
             menu.root,
             TPM_RETURNCMD | TPM_RIGHTBUTTON | placement,
@@ -520,6 +578,9 @@ pub fn show(hwnd: HWND) -> AppResult<Option<TrayEvent>> {
             hwnd,
             ptr::null(),
         );
+        if !hook.is_null() {
+            UnhookWindowsHookEx(hook);
+        }
         PostMessageW(hwnd, WM_NULL, 0, 0);
         choice
     };
@@ -670,6 +731,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rounded_popup_clips_the_native_frame_at_every_scale() {
+        assert!(popup_region(2, 300, 96).is_null());
+        assert!(popup_region(240, 2, 96).is_null());
+        for dpi in [96, 120, 144, 192, 288] {
+            unsafe {
+                let region = popup_region(240, 300, dpi);
+                assert!(!region.is_null());
+                let mut bounds = RECT::default();
+                let kind = GetRgnBox(region, &mut bounds);
+                let inset = 1 + (2 * dpi / 96) as i32;
+                let rounded = [inset, 239 - inset].into_iter().all(|x| {
+                    [inset, 299 - inset]
+                        .into_iter()
+                        .all(|y| PtInRegion(region, x, y) == 0)
+                });
+                let intact = [(1, 150), (238, 150), (120, 1), (120, 298)]
+                    .into_iter()
+                    .all(|(x, y)| PtInRegion(region, x, y) != 0);
+                DeleteObject(region);
+                assert_eq!(kind, COMPLEXREGION);
+                assert_eq!(
+                    (bounds.left, bounds.top, bounds.right, bounds.bottom),
+                    (1, 1, 239, 299)
+                );
+                let mut point = POINT { x: 500, y: 960 };
+                let work = RECT {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 940,
+                };
+                assert_ne!(anchor(&mut point, work) & TPM_BOTTOMALIGN, 0);
+                let visible_bottom = point.y - 300 + bounds.bottom;
+                assert_eq!(work.bottom - visible_bottom, 7);
+                assert!(rounded && intact, "Unexpected popup shape at {dpi} DPI");
+            }
+        }
+    }
+
+    #[test]
     fn menu_respects_taskbars_on_all_edges_and_negative_coordinates() {
         let work = RECT {
             left: -1920,
@@ -678,15 +779,15 @@ mod tests {
             bottom: 940,
         };
         for (x, y, px, py, flags) in [
-            (-25, 960, -25, 928, TPM_BOTTOMALIGN),
-            (-25, -120, -25, -88, 0),
-            (-1930, 250, -1908, 250, 0),
-            (12, 250, -12, 250, TPM_RIGHTALIGN),
-            (-1, 942, -12, 928, TPM_RIGHTALIGN | TPM_BOTTOMALIGN),
+            (-25, 960, -25, 934, TPM_BOTTOMALIGN),
+            (-25, -120, -25, -94, 0),
+            (-1930, 250, -1914, 250, 0),
+            (12, 250, -6, 250, TPM_RIGHTALIGN),
+            (-1, 942, -6, 934, TPM_RIGHTALIGN | TPM_BOTTOMALIGN),
             (-500, 250, -500, 250, 0),
         ] {
             let mut point = POINT { x, y };
-            assert_eq!(anchor(&mut point, work, 12), TPM_WORKAREA | flags);
+            assert_eq!(anchor(&mut point, work), TPM_WORKAREA | flags);
             assert_eq!((point.x, point.y), (px, py));
         }
     }

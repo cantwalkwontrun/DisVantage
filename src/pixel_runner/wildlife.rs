@@ -74,21 +74,6 @@ fn swimmer(
     beat: f32,
 ) {
     let size = SCALE;
-    let (outline, skin, muzzle, light) = if night {
-        (
-            Color32::from_rgb(20, 24, 48),
-            Color32::from_rgb(141, 151, 195),
-            Color32::from_rgb(184, 157, 188),
-            Color32::from_rgb(202, 219, 255),
-        )
-    } else {
-        (
-            HIPPO_OUTLINE,
-            HIPPO_BODY,
-            Color32::from_rgb(208, 172, 186),
-            Color32::from_rgb(228, 229, 246),
-        )
-    };
     let wake = if night {
         Color32::from_rgb(121, 157, 182)
     } else {
@@ -160,10 +145,10 @@ fn swimmer(
                 x
             };
             let colour = match ink {
-                b'o' => outline,
-                b'h' => light,
-                b's' => skin,
-                b'm' => muzzle,
+                b'o' => HIPPO_OUTLINE,
+                b'h' => HIPPO_HIGHLIGHT,
+                b's' => HIPPO_BODY,
+                b'm' => HIPPO_MUZZLE,
                 _ => continue,
             };
             block(
@@ -311,6 +296,24 @@ pub(super) fn wallow(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn distant_swimmers_share_the_foreground_colours_day_and_night() {
+        let ctx = egui::Context::default();
+        for night in [false, true] {
+            for view in [View::Side(true), View::Turning(false), View::Front] {
+                let output = ctx.run_ui(Default::default(), |ui| {
+                    swimmer(ui.painter(), Pos2::new(80., 60.), true, view, 1., night, 0.);
+                });
+                for colour in [HIPPO_OUTLINE, HIPPO_BODY, HIPPO_MUZZLE, HIPPO_HIGHLIGHT] {
+                    assert!(output.shapes.iter().any(|s| matches!(
+                        &s.shape, egui::epaint::Shape::Rect(r) if r.fill == colour
+                    )));
+                }
+                output.drop_without_applying_deltas();
+            }
+        }
+    }
+
     #[test]
     fn swimming_pauses_during_turn_and_resumes_in_the_same_direction() {
         for right in [false, true] {

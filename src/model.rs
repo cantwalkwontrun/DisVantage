@@ -102,9 +102,11 @@ pub struct RiverLocation {
     pub longitude: f64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub check_updates_daily: bool,
+    pub install_updates_in_tray: bool,
     pub background: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub river_location: Option<RiverLocation>,
@@ -119,6 +121,8 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
+            check_updates_daily: false,
+            install_updates_in_tray: false,
             river_location: None,
             background: 0,
             dark: true,

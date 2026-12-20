@@ -12,6 +12,8 @@ const SPRITE_HEIGHT: f32 = 26.0;
 pub(crate) const FOOTER_LANE_HEIGHT: u32 = riverbank::HEIGHT as u32 * SCALE as u32;
 const SPRITE_WIDTH: f32 = 38.0;
 const SPRITE_SIZE: Vec2 = Vec2::new(SPRITE_WIDTH * SCALE, SPRITE_HEIGHT * SCALE);
+const HIPPO_HIGHLIGHT: Color32 = Color32::from_rgb(177, 185, 203);
+const HIPPO_MUZZLE: Color32 = Color32::from_rgb(191, 176, 194);
 const HIPPO_OUTLINE: Color32 = Color32::from_rgb(60, 60, 86);
 const MOUTH_INTERIOR: Color32 = Color32::from_rgb(93, 44, 61);
 const IVORY: Color32 = Color32::from_rgb(255, 237, 182);
@@ -698,8 +700,6 @@ fn draw_scaled(
         );
     };
     let shade = Color32::from_rgb(126, 133, 160);
-    let highlight = Color32::from_rgb(177, 185, 203);
-    let muzzle = Color32::from_rgb(191, 176, 194);
     let pink = Color32::from_rgb(207, 147, 163);
     // Each passing pose lifts a diagonal pair while the other two feet
     // stay planted. A one-pixel tail flick follows the rear leg.
@@ -748,7 +748,7 @@ fn draw_scaled(
     }
     pixel(7.0, 18.0, 2.0, 2.0, shade);
     pixel(9.0, 19.0, 14.0, 1.0, shade);
-    pixel(11.0, 8.0, 6.0, 1.0, highlight);
+    pixel(11.0, 8.0, 6.0, 1.0, HIPPO_HIGHLIGHT);
     // Only the near ear is visible in profile. A single muted inner pixel
     // leaves the outer cup the same colour as the head.
     pixel(24., 4., 2., 4., HIPPO_OUTLINE);
@@ -777,9 +777,9 @@ fn draw_scaled(
         pixel(28.0, top + 4.0, 8.0, 15.0 - top, MOUTH_INTERIOR);
         pixel(30.0, 16.0, 5.0, 2.0, tongue);
         pixel(29.0, 18.0, 8.0, 3.0, HIPPO_OUTLINE);
-        pixel(30.0, 19.0, 6.0, 1.0, muzzle);
+        pixel(30.0, 19.0, 6.0, 1.0, HIPPO_MUZZLE);
         pixel(28.0, top, 8.0, 5.0, HIPPO_OUTLINE);
-        pixel(29.0, top + 1.0, 6.0, 3.0, muzzle);
+        pixel(29.0, top + 1.0, 6.0, 3.0, HIPPO_MUZZLE);
         pixel(33.0, top + 2.0, 1.0, 1.0, HIPPO_OUTLINE);
         pixel(29.0, top + 4.0, 2.0, 2.0, IVORY);
         pixel(33.0, top + 4.0, 2.0, 2.0, IVORY);
@@ -793,15 +793,15 @@ fn draw_scaled(
     pixel(29.0, 9.0, 8.0, 8.0, HIPPO_OUTLINE);
     pixel(27.0, 11.0, 9.0, 7.0, HIPPO_OUTLINE);
     pixel(36.0, 10.0, 2.0, 5.0, HIPPO_OUTLINE);
-    pixel(30.0, 10.0, 6.0, 6.0, muzzle);
-    pixel(28.0, 12.0, 7.0, 5.0, muzzle);
-    pixel(36.0, 11.0, 1.0, 3.0, muzzle);
+    pixel(30.0, 10.0, 6.0, 6.0, HIPPO_MUZZLE);
+    pixel(28.0, 12.0, 7.0, 5.0, HIPPO_MUZZLE);
+    pixel(36.0, 11.0, 1.0, 3.0, HIPPO_MUZZLE);
     pixel(33.0, 11.0, 1.0, 1.0, HIPPO_OUTLINE);
     pixel(35.0, 12.0, 1.0, 1.0, HIPPO_OUTLINE);
     pixel(29.0, 12.0, 1.0, 2.0, pink);
     match mood {
         Mood::Surprised => {
-            pixel(26.0, 7.0, 3.0, 3.0, highlight);
+            pixel(26.0, 7.0, 3.0, 3.0, HIPPO_HIGHLIGHT);
             pixel(27.0, 8.0, 1.0, 2.0, HIPPO_OUTLINE);
             pixel(31.0, 14.0, 3.0, 2.0, HIPPO_OUTLINE);
             pixel(35.0, 1.0, 1.0, 4.0, palette.warning);
@@ -853,7 +853,7 @@ fn draw_scaled(
         pixel(30.0, 15.0, 7.0, gap, MOUTH_INTERIOR);
         pixel(31.0, 15.0, 2.0, 1.0, IVORY);
         pixel(34.0, 15.0, 2.0, 1.0, IVORY);
-        pixel(31.0, 15.0 + gap, 6.0, 1.0, muzzle);
+        pixel(31.0, 15.0 + gap, 6.0, 1.0, HIPPO_MUZZLE);
     }
 }
 

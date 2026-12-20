@@ -1,27 +1,25 @@
-# DisVantage 1.3.0
+# DisVantage 1.3.1
 
 Download **DisVantage.exe** for Windows 10 or 11 (x64). Save it in a permanent
 folder and open it. No installer, .NET runtime or third-party display tool is required.
 
 ## What's new
 
-- New name and linked-monitor icon. The notification menu has command icons,
-  light and dark themes, and extra space next to the taskbar.
-- Choose from 24 gradients or 8 solid colours in **Settings → Window → Background**.
-- Preview profile changes before applying them. Manual refresh no longer applies
-  a pending startup profile after detection fails.
-- Cancel the two-second display sleep countdown with **Esc** or the hippo's
-  speech bubble. Status messages no longer resize the window.
-- The riverbank blends into the workspace, with moving water, swaying reeds,
-  swimming hippos and new animations.
+- Check for updates from Settings or the tray menu. The new What’s new screen
+  shows release notes and lets you install a newer stable version or choose Later.
+- Optional daily checks can install updates automatically while DisVantage is
+  idle in the tray. Both options are off by default. Updates verify the download
+  against GitHub’s SHA-256 digest, keep a backup and skip the startup display
+  profile when restarting.
+- The tray menu and its submenus have rounded, borderless corners. The tray
+  menu now sits 7 physical pixels from the taskbar regardless of display scaling.
+- Swimming hippos now match the main hippo’s colours and outline day and night.
 
 ## Upgrading
 
-If **Start with Windows** is enabled, disable it in the previous app, then
-choose **Exit** from its tray menu. Run **DisVantage.exe**, update your
-shortcuts and re-enable startup if desired. Profiles and preferences remain in
-`%APPDATA%\WorkMonitorSwitcher`. Windows Display Settings still controls layout,
-orientation and resolution.
+If you are using the public v1.3.0 build, choose **Exit** from the tray menu,
+keep a backup of your executable and replace it with **DisVantage.exe** in
+the same folder. Open it to finish. Your profiles and preferences stay in place.
 
 ## Download verification
 

@@ -29,6 +29,7 @@ pub enum TrayEvent {
     TurnOffDisplays,
     Settings,
     Diagnostics,
+    CheckUpdates,
     Toggle(crate::tray_menu::Preference),
     Failure(String),
     Exit,
@@ -85,7 +86,10 @@ fn send(event: TrayEvent) {
     if let Some(state) = native_state() {
         let focus = matches!(
             &event,
-            TrayEvent::Show | TrayEvent::Settings | TrayEvent::Diagnostics
+            TrayEvent::Show
+                | TrayEvent::Settings
+                | TrayEvent::Diagnostics
+                | TrayEvent::CheckUpdates
         );
         let _ = state.sender.send(event);
         reveal(&state, focus);
@@ -370,6 +374,15 @@ impl Tray {
         }
     }
 
+    pub fn main_window_hidden(&self) -> bool {
+        // Occlusion and minimisation alone are not consent to restart.
+        self.is_available()
+            && native_state().is_some_and(|state| unsafe {
+                let hwnd = state.main_window as HWND;
+                IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) == 0
+            })
+    }
+
     pub fn is_available(&self) -> bool {
         ICON_AVAILABLE.load(Ordering::Acquire)
     }
@@ -428,7 +441,23 @@ impl Drop for Tray {
 
 pub struct Instance(HANDLE);
 impl Instance {
-    pub fn acquire() -> Result<Option<Self>, String> {
+    pub fn acquire(restarting: bool) -> Result<Option<Self>, String> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match Self::try_acquire(restarting)? {
+                None if restarting && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100))
+                }
+                None if restarting => {
+                    return Err(
+                        "The previous instance is still running. Please reopen DisVantage.".into(),
+                    );
+                }
+                instance => return Ok(instance),
+            }
+        }
+    }
+    fn try_acquire(restarting: bool) -> Result<Option<Self>, String> {
         unsafe {
             // Share the legacy lock so an older copy cannot switch displays concurrently.
             let handle = CreateMutexW(ptr::null(), 0, w!("Local\\MonitorSwitcherDesktop"));
@@ -437,6 +466,9 @@ impl Instance {
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(handle);
+                if restarting {
+                    return Ok(None);
+                }
                 let window = FindWindowW(w!("DisVantageTray"), w!("DisVantage"));
                 if !window.is_null() && PostMessageW(window, SHOW, 0, 0) != 0 {
                     return Ok(None);

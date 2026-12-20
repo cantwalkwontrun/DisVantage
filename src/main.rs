@@ -9,6 +9,7 @@ mod store;
 mod theme;
 mod tray;
 mod tray_menu;
+mod updates;
 
 use eframe::egui::{self, Color32, RichText, Vec2};
 use model::*;
@@ -457,15 +458,21 @@ struct Application {
     detection_failures: usize,
     monitor_card_height: f32,
     last_window_size_request: Option<Vec2>,
+    updates: updates::Updates,
     footer_runner: pixel_runner::Runner,
 }
 
 impl Application {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, restarting: bool, return_to_tray: bool) -> Self {
         let app = Self::initialise(tray::Tray::new(cc));
         Self::configure_egui(&cc.egui_ctx);
         app.theme(&cc.egui_ctx);
         let mut app = app;
+        app.updates = updates::Updates::initialise(&app.dir);
+        if restarting {
+            app.startup_pending = false;
+            app.updates.return_to_tray = return_to_tray;
+        }
         app.scan(&cc.egui_ctx);
         app
     }
@@ -531,6 +538,7 @@ impl Application {
             detection_failures: 0,
             monitor_card_height: MONITOR_CARD_HEIGHT,
             last_window_size_request: None,
+            updates: updates::Updates::default(),
             footer_runner: pixel_runner::Runner::default(),
         };
         if let Err(error) = startup_state {
@@ -653,6 +661,14 @@ impl Application {
         scan.into_iter()
             .chain(retry)
             .chain(
+                self.updates
+                    .next
+                    .filter(|_| {
+                        self.settings.preferences.check_updates_daily && !self.shutting_down()
+                    })
+                    .map(|t| t.saturating_duration_since(Instant::now())),
+            )
+            .chain(
                 self.status_expires
                     .map(|deadline| deadline.saturating_duration_since(Instant::now())),
             )
@@ -708,22 +724,43 @@ impl Application {
         // Observe a native Close before draining worker/tray results, so a
         // completion arriving in this frame cannot start follow-up work.
         if ctx.input(|input| input.viewport().close_requested()) && !self.exit {
-            match close_action(
-                self.settings.preferences.minimise_to_tray && self.tray_available(),
-                self.busy,
-            ) {
-                CloseAction::Hide => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            if self.updates.installing.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else {
+                match close_action(
+                    self.settings.preferences.minimise_to_tray && self.tray_available(),
+                    self.busy,
+                ) {
+                    CloseAction::Hide => {
+                        if self.updates.open {
+                            self.updates.next.get_or_insert(Instant::now());
+                        }
+                        self.updates.open = false;
+                        if self.updates.ready.is_some()
+                            && self.settings.preferences.install_updates_in_tray
+                        {
+                            // Recheck once after Windows has applied the hide command.
+                            ctx.request_repaint_after(Duration::from_millis(150));
+                        }
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    }
+                    CloseAction::Wait => {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        self.close_when_done = true;
+                    }
+                    CloseAction::Exit => self.exit = true,
                 }
-                CloseAction::Wait => {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    self.close_when_done = true;
-                }
-                CloseAction::Exit => self.exit = true,
             }
         }
         self.events(ctx);
+        if self.updates.open
+            && self.updates.installing.is_none()
+            && ctx.input(|i| i.viewport().visible() == Some(false))
+        {
+            self.updates.open = false;
+        }
+        self.update_events(ctx);
         if self
             .status_expires
             .is_some_and(|deadline| Instant::now() >= deadline)
@@ -1177,7 +1214,11 @@ impl Application {
             .on_hover_text(format!("{label} · Click for display actions"))
     }
     fn modal_active(&self) -> bool {
-        self.save_dialog || self.pending.is_some() || self.delete_profile.is_some()
+        self.updates.open
+            || self.updates.installing.is_some()
+            || self.save_dialog
+            || self.pending.is_some()
+            || self.delete_profile.is_some()
     }
     fn shutting_down(&self) -> bool {
         self.exit || self.close_when_done
@@ -1423,6 +1464,9 @@ impl Application {
         if self.shutting_down() {
             return;
         }
+        if self.updates.installing.is_some() {
+            return;
+        }
         // Native menus can already have queued an action when a modal opens.
         // Guard the handler as well as the menu's displayed enabled state.
         if self.modal_active()
@@ -1478,6 +1522,7 @@ impl Application {
             tray::TrayEvent::TurnOffDisplays => self.turn_off_displays(ctx),
             tray::TrayEvent::Settings => self.tab = Tab::Settings,
             tray::TrayEvent::Diagnostics => self.tab = Tab::Diagnostics,
+            tray::TrayEvent::CheckUpdates => self.check_updates(ctx),
             tray::TrayEvent::Toggle(preference) => {
                 // Preferences do not mutate the display transaction. Do not
                 // drop a menu command when a background scan starts.
@@ -1513,6 +1558,7 @@ impl Application {
             }
             state.reliable = self.reliable;
             state.busy = self.busy;
+            state.checking_updates = self.updates.checking.is_some();
             state.modal_active = self.modal_active();
             state.storage_ok = self.storage_ok;
             state.can_apply = can_apply;
@@ -2499,6 +2545,38 @@ impl Application {
             })
             .response
             .on_hover_text(fallback);
+        ui.add_space(10.);
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(
+                &mut self.settings_draft.preferences.check_updates_daily,
+                "Check GitHub daily for updates",
+            );
+            let checking = self.updates.checking.is_some();
+            if ui
+                .add_enabled(
+                    !checking,
+                    egui::Button::new(if checking {
+                        "Checking…"
+                    } else {
+                        "Check for updates"
+                    }),
+                )
+                .clicked()
+            {
+                self.check_updates(ctx);
+            }
+        });
+        let prefs = &mut self.settings_draft.preferences;
+        if !prefs.check_updates_daily {
+            prefs.install_updates_in_tray = false;
+        }
+        let auto = egui::Checkbox::new(
+            &mut prefs.install_updates_in_tray,
+            "Install updates automatically when idle in the tray",
+        );
+        ui.add_enabled(prefs.check_updates_daily,auto).on_hover_text(
+            "DisVantage will verify the unsigned download against GitHub’s SHA-256 digest and restart in the tray."
+        );
         ui.add_space(14.0);
         if ui
             .add_enabled(self.storage_ok, primary_button(ui, "Save settings"))
@@ -2607,7 +2685,151 @@ impl Application {
         }
     }
 
+    fn check_updates(&mut self, ctx: &egui::Context) {
+        if self.shutting_down() || self.modal_active() || self.updates.checking.is_some() {
+            return;
+        }
+        self.updates.start(ctx, &self.dir, true);
+        self.set_status("Checking GitHub for updates…", false);
+    }
+
+    fn update_events(&mut self, ctx: &egui::Context) {
+        use mpsc::TryRecvError::Empty;
+        if self.shutting_down() {
+            return;
+        }
+        if let Some(rx) = &self.updates.installing {
+            match rx.try_recv() {
+                Err(Empty) => return,
+                Ok(Ok(())) => {
+                    self.exit = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                result => {
+                    self.updates.installing = None;
+                    self.updates.error = Some(
+                        result
+                            .unwrap_or(Err("The update was interrupted."))
+                            .unwrap_err(),
+                    );
+                }
+            }
+        }
+        if let Some(rx) = &self.updates.checking {
+            match rx.try_recv() {
+                Err(Empty) => return,
+                result => {
+                    self.updates.checking = None;
+                    if self.updates.manual || self.settings.preferences.check_updates_daily {
+                        match result {
+                            Ok(updates::Check::Available(release)) => {
+                                self.updates.ready = Some(release);
+                                self.set_status("Update available.", false);
+                            }
+                            Ok(updates::Check::Current) if self.updates.manual => {
+                                self.set_status("DisVantage is up to date.", false)
+                            }
+                            _ if self.updates.manual => {
+                                self.set_status("Could not check GitHub. Try again later.", true)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        // Refresh an old offer before unattended installation. A visible
+        // dialogue keeps the release the user is reviewing until dismissed.
+        if self.settings.preferences.check_updates_daily
+            && self.updates.next.is_some_and(|t| t <= Instant::now())
+        {
+            if self.updates.open {
+                self.updates.next = None;
+            } else {
+                self.updates.start(ctx, &self.dir, false);
+            }
+            return;
+        }
+        if self.updates.ready.is_some()
+            && self.auto_install_allowed()
+            && self
+                .tray
+                .as_ref()
+                .is_some_and(tray::Tray::main_window_hidden)
+        {
+            self.updates.begin_install(ctx, true);
+        }
+    }
+
+    fn update_warning(&self) -> Option<&'static str> {
+        if self.quarantined || !self.storage_ok {
+            Some("Resolve the display or settings error before updating.")
+        } else if self.startup_choice_dirty
+            || self.settings_draft.preferences != self.settings.preferences
+            || self.settings_draft.aliases != self.settings.aliases
+            || self.settings_draft.fallback != self.settings.fallback
+        {
+            Some("Choose Later and save your changes in Settings before updating.")
+        } else {
+            None
+        }
+    }
+
+    fn auto_install_allowed(&self) -> bool {
+        self.settings.preferences.check_updates_daily
+            && self.settings.preferences.install_updates_in_tray
+            && !self.updates.manual
+            && self.updates.error.is_none()
+            && self.updates.checking.is_none()
+            && !self.busy
+            && !self.shutting_down()
+            && !self.modal_active()
+            && self.reliable
+            && !self.startup_pending
+            && self.display_off_due.is_none()
+            && self.display_change_due.is_none()
+            && self.update_warning().is_none()
+    }
+
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested() || i.viewport().visible() == Some(false)) {
+            return;
+        }
+        if self.shutting_down()
+            || self.busy
+            || self.display_off_due.is_some()
+            || self.save_dialog
+            || self.pending.is_some()
+            || self.delete_profile.is_some()
+        {
+            return;
+        }
+        let Some(release) = &self.updates.ready else {
+            return;
+        };
+        self.updates.open = true;
+        let warning = self.update_warning();
+        match updates::dialog(
+            ctx,
+            release,
+            self.updates.installing.is_some(),
+            warning,
+            self.updates.error,
+        ) {
+            updates::Action::Later => {
+                self.updates.open = false;
+                self.updates.ready = None;
+                self.updates.error = None;
+                self.updates.next.get_or_insert(Instant::now());
+            }
+            updates::Action::Install => self.updates.begin_install(ctx, false),
+            updates::Action::Wait => {}
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
+        self.update_dialog(ctx);
         let screen = ctx.content_rect().size();
         let width = (screen.x - 60.).clamp(280., 410.);
         if self.save_dialog {
@@ -2931,6 +3153,9 @@ impl eframe::App for Application {
                     });
                 self.fit_monitor_window(&ctx, &scroll);
             });
+        if std::mem::take(&mut self.updates.return_to_tray) && self.tray_available() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         self.dialogs(&ctx);
         self.sync_live_preferences(&ctx);
         self.publish_tray_state();
@@ -2968,7 +3193,9 @@ fn main() {
         }
         return;
     }
-    let _instance = match tray::Instance::acquire() {
+    let restarting = args.iter().any(|arg| arg == "--after-update");
+    let return_to_tray = restarting && args.iter().any(|a| a == "--return-to-tray");
+    let _instance = match tray::Instance::acquire(restarting) {
         Ok(Some(i)) => i,
         Ok(None) => return,
         Err(e) => {
@@ -3000,7 +3227,7 @@ fn main() {
     if let Err(e) = eframe::run_native(
         "DisVantage",
         options,
-        Box::new(|cc| Ok(Box::new(Application::new(cc)))),
+        Box::new(|cc| Ok(Box::new(Application::new(cc, restarting, return_to_tray)))),
     ) {
         show_error(&e.to_string());
     }
@@ -4676,6 +4903,7 @@ mod tests {
             detection_failures: 0,
             monitor_card_height: MONITOR_CARD_HEIGHT,
             last_window_size_request: None,
+            updates: updates::Updates::default(),
             footer_runner: pixel_runner::Runner::default(),
         }
     }
@@ -5178,6 +5406,83 @@ mod tests {
         assert_eq!(close_action(true, false), CloseAction::Hide);
         assert_eq!(close_action(false, true), CloseAction::Wait);
         assert_eq!(close_action(false, false), CloseAction::Exit);
+    }
+
+    #[test]
+    fn daily_checks_are_opt_in_and_use_a_deadline() {
+        let mut app = application();
+        app.display_notifications = true;
+        app.status_expires = None;
+        app.updates.next = Some(Instant::now() + Duration::from_secs(3600));
+        assert!(!app.settings.preferences.check_updates_daily);
+        assert_eq!(app.background_wake_delay(), None);
+        app.settings.preferences.check_updates_daily = true;
+        let delay = app.background_wake_delay().unwrap().as_secs();
+        assert!((3598..=3600).contains(&delay));
+    }
+
+    #[test]
+    fn automatic_install_requires_explicit_opt_in_and_idle_state() {
+        let mut app = application();
+        assert!(!app.settings.preferences.install_updates_in_tray);
+        app.settings.preferences.check_updates_daily = true;
+        app.settings_draft = app.settings.clone();
+        assert!(!app.auto_install_allowed());
+        app.settings.preferences.install_updates_in_tray = true;
+        app.settings_draft = app.settings.clone();
+        assert!(app.auto_install_allowed());
+        let blocks: [fn(&mut Application); 13] = [
+            |a| a.busy = true,
+            |a| a.quarantined = true,
+            |a| a.storage_ok = false,
+            |a| a.startup_pending = true,
+            |a| a.display_off_due = Some(Instant::now()),
+            |a| a.display_change_due = Some(Instant::now()),
+            |a| a.updates.manual = true,
+            |a| a.updates.error = Some("failed"),
+            |a| a.settings_draft.preferences.dark = !a.settings.preferences.dark,
+            |a| a.save_dialog = true,
+            |a| a.reliable = false,
+            |a| a.close_when_done = true,
+            |a| a.startup_choice_dirty = true,
+        ];
+        for block in blocks {
+            let mut candidate = application();
+            candidate.settings = app.settings.clone();
+            candidate.settings_draft = app.settings.clone();
+            block(&mut candidate);
+            assert!(!candidate.auto_install_allowed());
+        }
+    }
+
+    #[test]
+    fn reopening_during_background_install_shows_progress() {
+        let mut app = application();
+        let ctx = egui::Context::default();
+        let (_tx, rx) = mpsc::channel();
+        app.updates.installing = Some(rx);
+        app.updates.ready = Some(updates::test_release());
+        assert!(app.modal_active());
+        assert!(!app.updates.open);
+        let output = ctx.run_ui(Default::default(), |_| app.update_dialog(&ctx));
+        output.drop_without_applying_deltas();
+        assert!(app.updates.open);
+    }
+
+    #[test]
+    fn install_blocks_exit_and_display_changes_until_completion() {
+        let mut app = application();
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        app.updates.installing = Some(rx);
+        app.updates.open = true;
+        app.handle_tray_event(tray::TrayEvent::Exit, &ctx);
+        app.handle_tray_event(tray::TrayEvent::TurnOffDisplays, &ctx);
+        assert!(!app.exit && app.display_off_due.is_none());
+        assert!(!app.can_apply());
+        tx.send(Ok(())).unwrap();
+        app.update_events(&ctx);
+        assert!(app.exit);
     }
 
     fn hidden_input() -> egui::RawInput {

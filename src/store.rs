@@ -149,7 +149,7 @@ pub fn save(dir: &Path, settings: &Settings) -> AppResult<()> {
     atomic_write(&path, &bytes).map_err(|e| format!("Unable to atomically save settings: {e}"))
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let mut name = path.as_os_str().to_owned();
     name.push(format!(".{}.{}.pending", std::process::id(), sequence));
