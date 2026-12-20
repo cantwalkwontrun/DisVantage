@@ -1,6 +1,6 @@
 # Reporting a security issue
 
-Please [report a vulnerability privately](https://github.com/cantwalkwontrun/monitor-switcher-rust/security/advisories/new)
+Please [report a vulnerability privately](https://github.com/cantwalkwontrun/SwiMon/security/advisories/new)
 instead of posting details in a public issue or pull request.
 
 Include the app version, Windows version, steps to reproduce and the impact
@@ -11,7 +11,7 @@ or logs. Do not attach your settings folder or unedited diagnostic exports.
 ## Checking a download
 
 Download the Windows executable and `SHA256SUMS.txt` from the
-[same GitHub release](https://github.com/cantwalkwontrun/monitor-switcher-rust/releases/latest).
+[same GitHub release](https://github.com/cantwalkwontrun/SwiMon/releases/latest).
 In PowerShell, open the download folder and run:
 
 ```powershell

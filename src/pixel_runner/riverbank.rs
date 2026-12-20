@@ -45,25 +45,29 @@ const BULRUSH: &[&str] = &[
     "........LLllt.lLL........",
 ];
 const PLUME: &[&str] = &[
-    "....PP.............................",
-    ".....p..PP.........................",
-    "......pp.p.........................",
-    "....ppppppp........................",
-    ".PPp...ppppppp.....................",
-    ".....pp....p..t....................",
-    "....PP...pp....t...................",
-    "........PP......t..................",
-    "................t..................",
-    "..............l..t.................",
-    "............ll.l..t..........s.....",
-    "..........lls..ll.t...l.....sss....",
-    ".........lss.ss.l..tlll.....s..s...",
-    "........ss....ssLl.t..ll...ssL..s..",
-    "......ss.......LsLlt..ll..sLL.L....",
-    ".............LL..LLt..ll.LLL...LL..",
-    "............L....sLLt.llLLss.....L.",
-    "..................lLL..lLLs........",
-    "..................lLL..LLss........",
+    "...................P...............",
+    "..................Ppp..............",
+    "..................Ppp..............",
+    "..................Ppp.....P........",
+    "..................Ppp....Ppp.......",
+    "..................ppp....Ppp.......",
+    "............P......p.....Ppp.......",
+    "...........Ppp.....t.....Ppp.......",
+    "...........Ppp.....t.....ppp.......",
+    "...........Ppp.....t......p..s.....",
+    "...........Ppp..s..t......t..s.....",
+    "...........ppp..s..t......t..s.....",
+    ".........l..p...s..t...L..t.Ls.....",
+    ".........l..t...sL.t...L..t.Ls.....",
+    ".........l..t...sL.t.l.L..t.Ls.....",
+    ".........lL.t...sL.t.llL..t.Ls.....",
+    ".........lL.t.L.sL.t.llL..t.Ls.....",
+    ".........lL.t.L.sL.tLllL..t.Ls.l...",
+    ".........lL.t.L.sL.tLllL..t.Ls.l...",
+    ".........lL.t.LlsL.tLllL..t.Ls.l...",
+    ".........lL.t.LlsL.tLllL..t.LsLl...",
+    ".........lL.t.LlsL.tLllL..t.LsLl...",
+    ".........lL.t.LlsL.tLllL..t.LsLl...",
 ];
 const REED_INKS: &[u8; 8] = b"slLthHpP";
 
@@ -203,6 +207,15 @@ impl Scene {
                 }
             }
         } else {
+            // Sparse, sunlit wisps leave the sun and the moving reeds clear.
+            for (at, y, len) in [(0.22, 6, 18), (0.51, 9, 11), (0.86, 4, 14)] {
+                let x = (w as f32 * at).round() as i32;
+                if x > 30 && x + len < w - 28 && (light - x).abs() > len + 7 {
+                    span(x + 3, y - 1, len / 3, ink(0xbce4f2));
+                    span(x, y, len, ink(0xcde9f1));
+                    span(x + len + 2, y, 2, ink(0xbce4f2));
+                }
+            }
             for (y, len) in [3, 5, 7, 7, 7, 5, 3].into_iter().enumerate() {
                 span(
                     light - len / 2,
@@ -210,6 +223,15 @@ impl Scene {
                     len,
                     if y < 5 { ink(0xffdf87) } else { ink(0xf4c46a) },
                 );
+            }
+        }
+        // A softer, more distant ridge adds depth without another texture.
+        let haze = c.sky[1].lerp_to_gamma(c.hill, 0.48);
+        for x in (0..w).step_by(4) {
+            let xf = x as f32;
+            let ridge = (1.8 * (xf / 23.).cos() + (xf / 7.).sin()).round() as i32;
+            for y in 14 - ridge..20 {
+                span(x, y as usize, 4, haze);
             }
         }
         for x in (0..w).step_by(8) {
@@ -275,6 +297,15 @@ impl Scene {
             }
         };
         quad(land, land);
+        // Reuse the breeze's lead and lag for two bands of reflected light.
+        // Draw from the same atlas before the reeds; leave calm frames cached.
+        for (y, bend) in [(21., bends[0]), (25., bends[1])] {
+            let dx = (bend * 0.45).round();
+            if dx != 0. && w >= 96. {
+                let source = rect((-dx).max(0.), y, w - dx.abs(), 4.);
+                quad(source, source.translate(vec2(dx, 0.)));
+            }
+        }
         let left = (w * 0.05).round().clamp(12., 19.) - 12.;
         let right = w - (w * 0.065).round().clamp(16., 25.) - 19.;
         for (mask, sx, x, base, bend) in [
@@ -611,6 +642,11 @@ mod tests {
                 let mut changes = [0, 0];
                 for y in 0..HEIGHT {
                     for x in 0..width {
+                        if (21..29).contains(&y) && (40..width - 48).contains(&x) {
+                            let shift = if y < 25 { 1 } else { 2 };
+                            assert_eq!(flexed[(x, y)], rest[(x - shift, y)]);
+                            continue;
+                        }
                         if rest[(x, y)] != flexed[(x, y)] {
                             assert!(
                                 y < 30 && (x < 40 || x + 48 >= width),
@@ -624,7 +660,7 @@ mod tests {
                 let texture = TextureId::Managed(1);
                 let lane = Rect::from_min_size(pos2(3., 9.), vec2(2. * width as f32, 72.));
                 assert_eq!(scene.mesh(texture, lane, [0.; 2]).indices.len(), 3 * 6);
-                assert!(scene.mesh(texture, lane, [3., 4.2]).indices.len() <= 12 * 6);
+                assert!(scene.mesh(texture, lane, [3., 4.2]).indices.len() <= 14 * 6);
             }
         }
         for width in [1, 25, 95, 96] {
@@ -634,6 +670,24 @@ mod tests {
                     .iter()
                     .all(|p| p.a() == 255)
             );
+        }
+    }
+
+    #[test]
+    fn reflections_follow_the_gust_then_drift_back_without_moving_the_shore() {
+        for dark in [false, true] {
+            let scene = Scene { width: 320, dark };
+            let calm = raster(scene, [0.; 2]);
+            let leading = raster(scene, [3., 0.]);
+            let recoil = raster(scene, [-3., -4.2]);
+            let light = if dark { 218 } else { 230 };
+            assert_eq!(leading[(light + 2, 21)], calm[(light + 1, 21)]);
+            assert_ne!(leading[(light + 2, 21)], calm[(light + 2, 21)]);
+            assert_eq!(leading[(light + 4, 25)], calm[(light + 4, 25)]);
+            assert_eq!(recoil[(light, 25)], calm[(light + 2, 25)]);
+            for y in [20, 29] {
+                assert_eq!(calm[(light, y)], recoil[(light, y)]);
+            }
         }
     }
 
@@ -753,7 +807,7 @@ mod tests {
                     false,
                     super::super::Mood::Content,
                     None,
-                    crate::theme::Palette::new(dark),
+                    (crate::theme::Palette::new(dark), dark),
                 );
             });
             for y in 0..HEIGHT * 2 {
@@ -769,10 +823,9 @@ mod tests {
                 if let egui::Shape::Rect(p) = &shape.shape {
                     for y in p.rect.top() as usize..(p.rect.bottom() as usize).min(HEIGHT * 2) {
                         for x in p.rect.left() as usize..(p.rect.right() as usize).min(WIDTH * 2) {
-                            sheet.put_pixel(
-                                x as u32,
-                                (n * HEIGHT * 2 + y) as u32,
-                                image::Rgba(p.fill.to_array()),
+                            image::Pixel::blend(
+                                sheet.get_pixel_mut(x as u32, (n * HEIGHT * 2 + y) as u32),
+                                &image::Rgba(p.fill.to_srgba_unmultiplied()),
                             );
                         }
                     }

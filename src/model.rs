@@ -48,7 +48,7 @@ pub struct Monitor {
     pub geometry: Option<Geometry>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Profile {
     pub name: String,
     #[serde(deserialize_with = "deserialize_targets")]
@@ -72,13 +72,21 @@ fn deserialize_targets<'de, D: serde::Deserializer<'de>>(
     Ok(targets)
 }
 
+/// Detection supplies one canonical path per monitor. Compare borrowed IDs so
+/// repainting the diagram or profile list never has to rebuild the active set.
+pub fn active_matches(targets: &BTreeSet<String>, monitors: &[Monitor]) -> bool {
+    let mut count = 0;
+    for monitor in monitors.iter().filter(|m| m.active) {
+        if !targets.contains(&monitor.path) {
+            return false;
+        }
+        count += 1;
+    }
+    count == targets.len()
+}
+
 pub fn profile_matches(profile: &Profile, monitors: &[Monitor]) -> bool {
-    let active: BTreeSet<_> = monitors
-        .iter()
-        .filter(|m| m.active)
-        .map(|m| m.path.clone())
-        .collect();
-    profile.targets == active
+    active_matches(&profile.targets, monitors)
         && profile.primary.as_ref().is_none_or(|primary| {
             monitors.iter().any(|m| {
                 &m.path == primary
@@ -97,6 +105,7 @@ pub struct RiverLocation {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub background: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub river_location: Option<RiverLocation>,
     pub dark: bool,
@@ -111,6 +120,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             river_location: None,
+            background: 0,
             dark: true,
             always_on_top: false,
             minimise_to_tray: true,
@@ -398,6 +408,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(settings.preferences.river_location, None);
+        assert_eq!(settings.preferences.background, 0);
         assert!(
             serde_json::to_value(&settings.preferences)
                 .unwrap()
@@ -409,9 +420,11 @@ mod tests {
             longitude: 151.2,
         };
         settings.preferences.river_location = Some(town);
+        settings.preferences.background = 31;
         let saved = serde_json::to_vec(&settings).unwrap();
         let loaded: Settings = serde_json::from_slice(&saved).unwrap();
         assert_eq!(loaded.preferences.river_location, Some(town));
+        assert_eq!(loaded.preferences.background, 31);
         assert!(loaded.preferences.dark);
         assert_eq!(loaded.selected, "Work");
         settings

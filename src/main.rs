@@ -22,8 +22,13 @@ use std::{
 const MONITOR_SCAN_INTERVAL: Duration = Duration::from_secs(30);
 const DISPLAY_CHANGE_SETTLE: Duration = Duration::from_millis(500);
 const MIN_BACKGROUND_WAKE: Duration = Duration::from_millis(50);
-const MONITOR_CARD_HEIGHT: f32 = 112.0;
+const MONITOR_CARD_HEIGHT: f32 = 102.0;
 const MONITOR_CARD_GAP: f32 = 10.0;
+
+enum MonitorAction {
+    Toggle(String),
+    Reorder(String, String),
+}
 
 fn monitor_columns(count: usize) -> usize {
     match count {
@@ -89,7 +94,11 @@ fn navigation_tabs(ui: &mut egui::Ui, selected: Tab) -> Option<Tab> {
         let mut selection = None;
         for tab in Tab::ALL {
             let current = tab == selected;
-            let text = RichText::new(tab.label()).size(13.0).color(palette.text);
+            let text = RichText::new(tab.label()).size(13.0).color(if current {
+                palette.text
+            } else {
+                palette.muted
+            });
             let response = ui.add(
                 egui::Button::selectable(current, if current { text.strong() } else { text })
                     .frame(false)
@@ -113,6 +122,15 @@ fn navigation_tabs(ui: &mut egui::Ui, selected: Tab) -> Option<Tab> {
                     stroke,
                 );
             }
+            if response.has_focus() && !ui.input(|i| i.pointer.any_down()) {
+                ui.painter().rect_stroke(
+                    response.rect,
+                    4.0,
+                    egui::Stroke::new(1.0, palette.muted),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             if response.clicked() && !current {
                 selection = Some(tab);
             }
@@ -122,12 +140,12 @@ fn navigation_tabs(ui: &mut egui::Ui, selected: Tab) -> Option<Tab> {
     .inner
 }
 
-fn current_primary(monitors: &[Monitor]) -> Option<String> {
+fn current_primary(monitors: &[Monitor]) -> Option<&str> {
     let mut candidates = monitors
         .iter()
         .filter(|m| m.active && m.geometry.as_ref().is_some_and(|g| g.x == 0 && g.y == 0));
     let first = candidates.next()?;
-    candidates.next().is_none().then(|| first.path.clone())
+    candidates.next().is_none().then_some(first.path.as_str())
 }
 
 fn fallback_label(settings: &Settings, monitors: &[Monitor]) -> String {
@@ -585,6 +603,13 @@ impl Application {
         }));
         ctx.request_repaint();
     }
+    fn live_background(&self) -> u8 {
+        if self.tab == Tab::Settings {
+            self.settings_draft.preferences.background
+        } else {
+            self.settings.preferences.background
+        }
+    }
     fn sync_live_preferences(&mut self, ctx: &egui::Context) {
         let preferences = if self.tab == Tab::Settings {
             &self.settings_draft.preferences
@@ -819,6 +844,7 @@ impl Application {
             self.report(format!("Could not save settings: {e}"), true);
             return false;
         }
+        self.startup_pending &= next.preferences.apply_on_start;
         self.settings = next;
         self.footer_runner.react(pixel_runner::Mood::Happy);
         true
@@ -833,6 +859,7 @@ impl Application {
             .and_then(|_| startup::save(enabled, || store::save(&self.dir, &next)))
         {
             Ok(()) => {
+                self.startup_pending &= next.preferences.apply_on_start;
                 self.settings = next;
                 self.startup_registered = Some(enabled);
                 self.footer_runner.react(pixel_runner::Mood::Happy);
@@ -915,6 +942,10 @@ impl Application {
             self.report("Settings saved.", false);
         }
     }
+    fn manual_refresh(&mut self, ctx: &egui::Context) {
+        self.startup_pending = false;
+        self.scan(ctx);
+    }
     fn scan(&mut self, ctx: &egui::Context) {
         if self.shutting_down() || self.busy {
             return;
@@ -951,6 +982,12 @@ impl Application {
             ctx.request_repaint();
         });
     }
+    fn targets_present(&self, targets: &BTreeSet<String>) -> bool {
+        targets
+            .iter()
+            .all(|path| self.monitors.iter().any(|m| &m.path == path))
+    }
+
     fn can_apply(&self) -> bool {
         !self.shutting_down()
             && !self.busy
@@ -958,10 +995,9 @@ impl Application {
             && self.reliable
             && !self.quarantined
             && self.storage_ok
-            && self
-                .settings
-                .profile()
-                .is_some_and(|p| !profile_matches(p, &self.monitors))
+            && self.settings.profile().is_some_and(|p| {
+                self.targets_present(&p.targets) && !profile_matches(p, &self.monitors)
+            })
     }
     fn can_turn_off_displays(&self) -> bool {
         !self.shutting_down()
@@ -972,6 +1008,8 @@ impl Application {
     fn turn_off_displays(&mut self, ctx: &egui::Context) {
         if self.can_turn_off_displays() {
             self.display_off_due = Some(Instant::now() + Duration::from_secs(2));
+            self.footer_runner.cancel_rect = None;
+            ctx.request_repaint();
             self.schedule_background_wake(ctx);
         }
     }
@@ -986,6 +1024,17 @@ impl Application {
         };
         if self.shutting_down() {
             self.display_off_due = None;
+        } else if ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                || self.footer_runner.cancel_rect.is_some_and(|rect| {
+                    input.events.iter().any(|event| {
+                        matches!(event, egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed: true, ..
+                    } if rect.contains(*pos))
+                    })
+                })
+        }) {
+            self.cancel_display_sleep(ctx);
         } else if self.busy || self.modal_active() {
             self.display_off_due = None;
             self.report(
@@ -1004,6 +1053,11 @@ impl Application {
             }
         }
     }
+    fn cancel_display_sleep(&mut self, ctx: &egui::Context) {
+        self.display_off_due = None;
+        self.set_status("Display sleep cancelled.", false);
+        ctx.request_repaint();
+    }
     fn can_toggle_monitor(&self, path: &str) -> bool {
         !self.shutting_down()
             && self.reliable
@@ -1012,7 +1066,13 @@ impl Application {
             && !self.quarantined
             && self.storage_ok
             && self.display_off_due.is_none()
-            && desired_for_toggle(&self.monitors, path).is_ok()
+            && self
+                .monitors
+                .iter()
+                .find(|m| m.path == path)
+                .is_some_and(|target| {
+                    !target.active || self.monitors.iter().any(|m| m.active && m.path != path)
+                })
     }
     fn diagram_monitor_menu(&self, response: &egui::Response, monitor: &Monitor) -> bool {
         let command = if response.secondary_clicked() {
@@ -1039,7 +1099,7 @@ impl Application {
                 chosen = true;
                 ui.close();
             }
-            if monitor.active && active_set(&self.monitors).len() == 1 {
+            if monitor.active && self.monitors.iter().filter(|m| m.active).count() == 1 {
                 ui.label("At least one display must remain enabled.");
             }
         });
@@ -1072,9 +1132,9 @@ impl Application {
                 palette.surface
             },
             egui::Stroke::new(
-                1.0,
+                if highlighted { 2.0 } else { 1.0 },
                 if highlighted {
-                    palette.accent
+                    ui.visuals().hyperlink_color
                 } else {
                     palette.border
                 },
@@ -1204,31 +1264,32 @@ impl Application {
             ctx.request_repaint();
         });
     }
+    fn replace_monitors(&mut self, mut monitors: Vec<Monitor>) {
+        // A disabled display has no CCD friendly name. Reuse its last name
+        // by physical identity, never by the temporary Windows source number.
+        for monitor in monitors.iter_mut().filter(|m| !m.active) {
+            if let Some(previous) = self.monitors.iter().find(|old| old.path == monitor.path) {
+                monitor.name.clone_from(&previous.name);
+            }
+        }
+        monitors.sort_by_key(|m| {
+            self.settings
+                .order
+                .iter()
+                .position(|p| p == &m.path)
+                .unwrap_or(usize::MAX)
+        });
+        self.monitors = monitors;
+    }
     fn events(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.rx.try_recv() {
             self.busy = false;
             match event {
-                WorkerEvent::Detected(Ok(mut monitors)) => {
+                WorkerEvent::Detected(Ok(monitors)) => {
                     self.last_scan = Instant::now();
                     self.detection_failures = 0;
-                    // An inactive monitor has no CCD friendly name. Retain its last
-                    // observed name without retaining disconnected devices themselves.
-                    for monitor in monitors.iter_mut().filter(|monitor| !monitor.active) {
-                        if let Some(previous) =
-                            self.monitors.iter().find(|old| old.path == monitor.path)
-                        {
-                            monitor.name.clone_from(&previous.name);
-                        }
-                    }
-                    self.monitors = monitors;
+                    self.replace_monitors(monitors);
                     self.reliable = true;
-                    self.monitors.sort_by_key(|m| {
-                        self.settings
-                            .order
-                            .iter()
-                            .position(|p| p == &m.path)
-                            .unwrap_or(usize::MAX)
-                    });
                     if self.startup_pending {
                         self.startup_pending = false;
                         if self.can_apply() {
@@ -1243,6 +1304,8 @@ impl Application {
                     self.detection_failures += 1;
                     if self.detection_failures <= 3 && !self.shutting_down() {
                         self.display_change_due = Some(Instant::now() + Duration::from_secs(2));
+                    } else {
+                        self.startup_pending = false;
                     }
                     self.report(e, true);
                 }
@@ -1263,14 +1326,7 @@ impl Application {
                         }
                     };
                     let observed = active_geometry(&monitors);
-                    self.monitors = monitors;
-                    self.monitors.sort_by_key(|m| {
-                        self.settings
-                            .order
-                            .iter()
-                            .position(|p| p == &m.path)
-                            .unwrap_or(usize::MAX)
-                    });
+                    self.replace_monitors(monitors);
                     self.reliable = observed.is_ok();
                     match action {
                         PreflightAction::Save {
@@ -1314,7 +1370,9 @@ impl Application {
                             {
                                 continue;
                             }
-                            if observed.as_ref().ok() != Some(&baseline) {
+                            if observed.as_ref().ok() != Some(&baseline)
+                                || !self.targets_present(&targets)
+                            {
                                 self.pending = None;
                                 self.pending_primary = None;
                                 self.report("The display setup changed. Review the new setup and apply again.", true);
@@ -1412,11 +1470,11 @@ impl Application {
             tray::TrayEvent::SaveProfile => {
                 if self.reliable && !self.busy && self.storage_ok {
                     self.save_name = self.settings.selected.clone();
-                    self.save_primary = current_primary(&self.monitors);
+                    self.save_primary = current_primary(&self.monitors).map(str::to_owned);
                     self.save_dialog = true;
                 }
             }
-            tray::TrayEvent::Refresh => self.scan(ctx),
+            tray::TrayEvent::Refresh => self.manual_refresh(ctx),
             tray::TrayEvent::TurnOffDisplays => self.turn_off_displays(ctx),
             tray::TrayEvent::Settings => self.tab = Tab::Settings,
             tray::TrayEvent::Diagnostics => self.tab = Tab::Diagnostics,
@@ -1444,36 +1502,127 @@ impl Application {
         ctx.request_repaint();
     }
     fn publish_tray_state(&self) {
-        tray_menu::update(tray_menu::State {
-            settings: self.settings.clone(),
-            active: active_set(&self.monitors),
-            primary: current_primary(&self.monitors),
-            reliable: self.reliable,
-            busy: self.busy,
-            modal_active: self.modal_active(),
-            storage_ok: self.storage_ok,
-            can_apply: self.can_apply(),
-            can_turn_off_displays: self.can_turn_off_displays(),
-            startup: self.startup_registered,
+        let primary = current_primary(&self.monitors);
+        let can_apply = self.can_apply();
+        tray_menu::update(&self.settings, |state| {
+            if !active_matches(&state.active, &self.monitors) {
+                state.active = active_set(&self.monitors);
+            }
+            if state.primary.as_deref() != primary {
+                state.primary = primary.map(str::to_owned);
+            }
+            state.reliable = self.reliable;
+            state.busy = self.busy;
+            state.modal_active = self.modal_active();
+            state.storage_ok = self.storage_ok;
+            state.can_apply = can_apply;
+            state.can_turn_off_displays = self.can_turn_off_displays();
+            state.startup = self.startup_registered;
         });
     }
+    fn profile_hint(&self, palette: theme::Palette) -> (&'static str, Color32) {
+        if self.quarantined {
+            ("Display changes locked", palette.warning)
+        } else if !self.storage_ok {
+            ("Settings unavailable", palette.warning)
+        } else if self.busy {
+            ("Checking displays…", palette.muted)
+        } else if !self.reliable {
+            ("Detection unavailable · Refresh to retry", palette.warning)
+        } else if self.settings.profile().is_none() {
+            ("Save current set to create a profile", palette.muted)
+        } else if self
+            .settings
+            .profile()
+            .is_some_and(|p| !self.targets_present(&p.targets))
+        {
+            ("Reconnect missing displays", palette.warning)
+        } else if self.can_apply() {
+            ("Click Apply to use this profile", palette.text)
+        } else if self.modal_active() || self.shutting_down() {
+            ("", palette.muted)
+        } else {
+            ("Current profile", palette.success)
+        }
+    }
+
+    fn display_title(&self, path: &str) -> String {
+        self.monitors
+            .iter()
+            .find(|m| m.path == path)
+            .map(|m| self.settings.title(m))
+            .or_else(|| {
+                self.settings
+                    .aliases
+                    .get(path)
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+            })
+            .unwrap_or_else(|| "Unavailable display".into())
+    }
+
+    fn profile_changes(&self, targets: &BTreeSet<String>, primary: Option<&str>) -> Vec<String> {
+        let mut lines = Vec::new();
+        for path in targets {
+            if !self.monitors.iter().any(|m| &m.path == path) {
+                lines.push(format!("Reconnect: {}", self.display_title(path)));
+            }
+        }
+        if !lines.is_empty() {
+            return lines;
+        }
+        for m in &self.monitors {
+            let enabled = targets.contains(&m.path);
+            if enabled != m.active {
+                let action = if enabled { "Enable" } else { "Disable" };
+                lines.push(format!("{action}: {}", self.settings.title(m)));
+            }
+        }
+        if let Some(path) = primary
+            && Some(path) != current_primary(&self.monitors)
+        {
+            lines.push(format!("Main display: {}", self.display_title(path)));
+        }
+        lines
+    }
+
+    fn apply_preview(&self, ui: &mut egui::Ui) {
+        let palette = theme::Palette::new(ui.visuals().dark_mode);
+        let available = self.can_apply();
+        if !available {
+            let (hint, colour) = self.profile_hint(palette);
+            ui.colored_label(colour, hint);
+        }
+        if let Some(profile) = self.settings.profile()
+            && (available
+                || (self.reliable && !self.busy && !self.targets_present(&profile.targets)))
+        {
+            for line in self.profile_changes(&profile.targets, profile.primary.as_deref()) {
+                ui.label(line);
+            }
+        }
+    }
+
     fn profile_strip(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let palette = theme::Palette::new(ui.visuals().dark_mode);
+        let inline = ui.available_width() >= 600.0;
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("MONITOR PROFILE")
-                    .small()
-                    .color(ui.visuals().weak_text_color()),
-            );
+            ui.label(RichText::new("Profile").strong());
             let mut selected = self.settings.selected.clone();
-            ui.add_enabled_ui(!self.busy, |ui| {
+            let can_select = !self.busy && self.storage_ok && !self.settings.profiles.is_empty();
+            ui.add_enabled_ui(can_select, |ui| {
+                ui.set_width(180.0);
                 egui::ComboBox::from_id_salt("profile")
                     .width(180.0)
+                    .wrap_mode(egui::TextWrapMode::Truncate)
                     .selected_text(&selected)
                     .show_ui(ui, |ui| {
                         for p in &self.settings.profiles {
                             ui.selectable_value(&mut selected, p.name.clone(), &p.name);
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text(&self.settings.selected);
             });
             if self.settings.selected != selected {
                 self.startup_pending = false;
@@ -1483,9 +1632,15 @@ impl Application {
                     self.status.clear();
                 }
             }
+            if inline {
+                let (hint, color) = self.profile_hint(palette);
+                ui.label(RichText::new(hint).size(12.0).color(color));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(self.can_apply(), primary_button(ui, "Apply profile"))
+                    .on_hover_ui(|ui| self.apply_preview(ui))
+                    .on_disabled_hover_ui(|ui| self.apply_preview(ui))
                     .clicked()
                 {
                     let p = self.settings.profile().unwrap().clone();
@@ -1493,24 +1648,10 @@ impl Application {
                 }
             });
         });
-        let text = if self.busy {
-            "Checking displays…"
-        } else if !self.reliable {
-            "Detection unavailable · Refresh to retry"
-        } else if self
-            .settings
-            .profile()
-            .is_some_and(|p| profile_matches(p, &self.monitors))
-        {
-            "Current profile"
-        } else {
-            "Click Apply to use this profile"
-        };
-        ui.label(
-            RichText::new(text)
-                .small()
-                .color(ui.visuals().weak_text_color()),
-        );
+        if !inline {
+            let (hint, color) = self.profile_hint(palette);
+            ui.label(RichText::new(hint).size(12.0).color(color));
+        }
     }
     fn topology(&self, ui: &mut egui::Ui) -> Option<String> {
         let mut action = None;
@@ -1533,10 +1674,31 @@ impl Application {
         for ((m, g), relative) in active.into_iter().zip(rectangles) {
             let r = relative.translate(rect.min.to_vec2());
             let primary = g.x == 0 && g.y == 0;
+            let label = self.settings.title(m);
+            let description = if primary {
+                format!("{label} · Main display")
+            } else {
+                label.clone()
+            };
+            let response = ui
+                .interact(
+                    r,
+                    ui.id().with(("diagram-monitor", &m.path)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("{description} · Click for display actions"));
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &description)
+            });
+            let highlighted = response.hovered() || response.has_focus();
+            let accent = ui.visuals().hyperlink_color;
             ui.painter().rect_filled(
                 r,
                 7.0,
-                if primary {
+                if highlighted {
+                    palette.hover
+                } else if primary {
                     palette.selected_card
                 } else {
                     ui.visuals().widgets.inactive.bg_fill
@@ -1546,16 +1708,23 @@ impl Application {
                 r,
                 7.0,
                 egui::Stroke::new(
-                    1.0_f32,
-                    if primary {
-                        palette.accent
+                    if highlighted { 2.0 } else { 1.0 },
+                    if highlighted || primary {
+                        accent
                     } else {
                         ui.visuals().weak_text_color()
                     },
                 ),
                 egui::StrokeKind::Inside,
             );
-            let label = self.settings.title(m);
+            // A short taskbar marks the main display even without colour.
+            if primary && r.width() >= 32.0 && r.height() >= 40.0 {
+                let bar = egui::Rect::from_center_size(
+                    egui::pos2(r.center().x, r.bottom() - 7.0),
+                    Vec2::new((r.width() * 0.32).min(48.0), 3.0),
+                );
+                ui.painter().rect_filled(bar, 1.5, accent);
+            }
             let width = (r.width() - 6.0).max(1.0);
             let natural = ui.painter().layout_no_wrap(
                 label.clone(),
@@ -1579,20 +1748,6 @@ impl Application {
                     text,
                     ui.visuals().text_color(),
                 );
-            let response = ui
-                .interact(
-                    r,
-                    ui.id().with(("diagram-monitor", &m.path)),
-                    egui::Sense::click(),
-                )
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!(
-                    "{} · Click for display actions",
-                    self.settings.title(m)
-                ));
-            response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, self.settings.title(m))
-            });
             if self.diagram_monitor_menu(&response, m) {
                 action = Some(m.path.clone());
             }
@@ -1650,12 +1805,14 @@ impl Application {
         action
     }
     fn monitor_card(
-        &mut self,
+        &self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         monitor: &Monitor,
         width: f32,
-    ) -> (egui::Response, f32) {
+    ) -> (egui::Response, f32, Option<MonitorAction>) {
+        let mut action = None;
+        let movable = self.can_reorder();
         let palette = theme::Palette::new(ui.visuals().dark_mode);
         let id = ui.id().with(("monitor-card", &monitor.path));
         ui.scope_builder(
@@ -1673,7 +1830,7 @@ impl Application {
                         ui.set_max_width(inner_width);
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.horizontal(|ui| {
-                            let drag = monitor_drag_grip(ui, &monitor.path, !self.busy);
+                            let drag = monitor_drag_grip(ui, &monitor.path, movable);
                             if drag.drag_started() {
                                 drag.dnd_set_drag_payload(monitor.path.clone());
                             }
@@ -1775,7 +1932,7 @@ impl Application {
                                 )
                                 .on_hover_text(&summary);
                             });
-                        monitor_information(ui, monitor);
+                        let info = monitor_information(ui, monitor);
                         let content = ui.min_rect();
                         let action_height = ui
                             .spacing()
@@ -1786,15 +1943,27 @@ impl Application {
                                     + 2.0 * ui.spacing().button_padding.y,
                             )
                             .ceil();
-                        let natural_height = content.height() + 4.0 + action_height + 22.0;
+                        let share_row = info.body_response.is_none()
+                            && content.right() - info.header_response.rect.right() >= 192.0;
+                        let action_width = if share_row { 182.0 } else { inner_width };
+                        let footer_offset = if share_row {
+                            info.header_response.rect.top() - content.top()
+                        } else {
+                            content.height() + 4.0
+                        };
+                        let natural_height = footer_offset + action_height + 22.0;
                         let target_height = MONITOR_CARD_HEIGHT.max(natural_height);
                         let footer_top = content.top() + target_height - 22.0 - action_height;
-                        ui.add_space((footer_top - ui.cursor().top()).max(0.0));
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(inner_width, action_height),
-                            egui::Layout::right_to_left(egui::Align::Center),
+                        let actions = egui::Rect::from_min_size(
+                            egui::pos2(content.left() + inner_width - action_width, footer_top),
+                            Vec2::new(action_width, action_height),
+                        );
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .max_rect(actions)
+                                .layout(egui::Layout::right_to_left(egui::Align::Center)),
                             |ui| {
-                                ui.set_min_size(Vec2::new(inner_width, action_height));
+                                ui.set_min_size(actions.size());
                                 if ui
                                     .add_enabled(
                                         self.can_toggle_monitor(&monitor.path),
@@ -1807,32 +1976,19 @@ impl Application {
                                     )
                                     .clicked()
                                 {
-                                    match desired_for_toggle(&self.monitors, &monitor.path) {
-                                        Ok(set) => self.request(
-                                            set,
-                                            format!("Monitor '{}'", self.settings.title(monitor)),
-                                            None,
-                                            ctx,
-                                        ),
-                                        Err(error) => self.report(error, true),
-                                    }
+                                    action = Some(MonitorAction::Toggle(monitor.path.clone()));
                                 }
                                 let index = self
                                     .monitors
                                     .iter()
                                     .position(|item| item.path == monitor.path);
-                                let movable = !self.busy
-                                    && !self.modal_active()
-                                    && self.storage_ok
-                                    && !self.shutting_down();
                                 for (label, direction, tooltip) in [
                                     ("↓", 1_isize, "Move monitor down"),
                                     ("↑", -1, "Move monitor up"),
                                 ] {
                                     let target = index
                                         .and_then(|index| index.checked_add_signed(direction))
-                                        .and_then(|index| self.monitors.get(index))
-                                        .map(|item| item.path.clone());
+                                        .and_then(|index| self.monitors.get(index));
                                     let button = ui
                                         .add_enabled(
                                             movable && target.is_some(),
@@ -1850,7 +2006,10 @@ impl Application {
                                     if button.clicked()
                                         && let Some(target) = target
                                     {
-                                        self.reorder_monitors(&monitor.path, &target);
+                                        action = Some(MonitorAction::Reorder(
+                                            monitor.path.clone(),
+                                            target.path.clone(),
+                                        ));
                                     }
                                 }
                             },
@@ -1861,7 +2020,7 @@ impl Application {
                         ));
                         natural_height
                     });
-                (frame.response, frame.inner)
+                (frame.response, frame.inner, action)
             },
         )
         .inner
@@ -1915,34 +2074,22 @@ impl Application {
 
     fn monitors(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let palette = theme::Palette::new(ui.visuals().dark_mode);
-        if let Some(path) = self.topology(ui)
-            && self.can_toggle_monitor(&path)
-        {
-            let title = self
-                .monitors
-                .iter()
-                .find(|m| m.path == path)
-                .map(|m| self.settings.title(m))
-                .unwrap_or_else(|| "Display".into());
-            match desired_for_toggle(&self.monitors, &path) {
-                Ok(targets) => self.request(targets, format!("Monitor '{title}'"), None, ctx),
-                Err(error) => self.report(error, true),
-            }
-        }
+        // Draw against one borrowed inventory, then process at most one action.
+        let mut action = self.topology(ui).map(MonitorAction::Toggle);
         ui.add_space(6.0);
         let columns = monitor_columns_at_width(self.monitors.len(), ui.available_width());
         let width =
             (ui.available_width() - MONITOR_CARD_GAP * (columns - 1) as f32) / columns as f32;
         let mut natural_height = MONITOR_CARD_HEIGHT;
-        let mut moved = None;
         egui::Grid::new("monitor-card-grid")
             .num_columns(columns)
             .min_col_width(width)
             .max_col_width(width)
             .spacing(Vec2::splat(MONITOR_CARD_GAP))
             .show(ui, |ui| {
-                for (index, monitor) in self.monitors.clone().into_iter().enumerate() {
-                    let (response, height) = self.monitor_card(ui, ctx, &monitor, width);
+                for (index, monitor) in self.monitors.iter().enumerate() {
+                    let (response, height, clicked) = self.monitor_card(ui, ctx, monitor, width);
+                    action = action.take().or(clicked);
                     natural_height = natural_height.max(height);
                     if let Some(payload) = response.dnd_hover_payload::<String>()
                         && *payload != monitor.path
@@ -1957,7 +2104,9 @@ impl Application {
                     if let Some(payload) = response.dnd_release_payload::<String>()
                         && *payload != monitor.path
                     {
-                        moved = Some((payload.as_ref().clone(), monitor.path));
+                        action.get_or_insert_with(|| {
+                            MonitorAction::Reorder(payload.as_ref().clone(), monitor.path.clone())
+                        });
                     }
                     if (index + 1) % columns == 0 {
                         ui.end_row();
@@ -1968,12 +2117,27 @@ impl Application {
             self.monitor_card_height = natural_height;
             ctx.request_repaint();
         }
-        if let Some((from, to)) = moved {
-            self.reorder_monitors(&from, &to);
+        match action {
+            Some(MonitorAction::Reorder(from, to)) => self.reorder_monitors(&from, &to),
+            Some(MonitorAction::Toggle(path)) if self.can_toggle_monitor(&path) => {
+                match desired_for_toggle(&self.monitors, &path) {
+                    Ok(targets) => self.request(
+                        targets,
+                        format!("Monitor '{}'", self.display_title(&path)),
+                        None,
+                        ctx,
+                    ),
+                    Err(error) => self.report(error, true),
+                }
+            }
+            _ => {}
         }
     }
+    fn can_reorder(&self) -> bool {
+        !self.busy && !self.modal_active() && self.storage_ok && !self.shutting_down()
+    }
     fn reorder_monitors(&mut self, from: &str, to: &str) {
-        if self.busy || self.modal_active() || !self.storage_ok || self.shutting_down() {
+        if !self.can_reorder() {
             return;
         }
         let mut ordered = self.monitors.clone();
@@ -1987,7 +2151,7 @@ impl Application {
     }
     fn monitor_active_badge(&self, ui: &mut egui::Ui) {
         let palette = theme::Palette::new(ui.visuals().dark_mode);
-        let active = active_set(&self.monitors).len();
+        let active = self.monitors.iter().filter(|m| m.active).count();
         let all_active = active > 0 && active == self.monitors.len();
         egui::Frame::new()
             .fill(if all_active {
@@ -2054,7 +2218,13 @@ impl Application {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(&profile.name).size(18.0).strong());
+                            let controls = if current && !selected { 208.0 } else { 126.0 };
+                            ui.set_width((ui.available_width() - controls).max(80.0));
+                            ui.add(
+                                egui::Label::new(RichText::new(&profile.name).size(18.0).strong())
+                                    .truncate(),
+                            )
+                            .on_hover_text(&profile.name);
                             ui.label(
                                 RichText::new(format!(
                                     "{} {} enabled",
@@ -2070,29 +2240,28 @@ impl Application {
                             );
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if (!selected || !current)
+                            if !selected
                                 && ui
                                     .add_enabled(
-                                        !selected && !self.busy && self.storage_ok,
-                                        egui::Button::new(if selected {
-                                            "Selected"
-                                        } else {
-                                            "Select profile"
-                                        }),
+                                        !self.busy && self.storage_ok,
+                                        egui::Button::new("Select profile"),
                                     )
                                     .clicked()
                             {
                                 selection = Some(profile.name.clone());
                             }
-                            if current {
+                            if current || selected {
+                                let (text, ink, fill) = if current {
+                                    ("Current", palette.success, palette.success_fill)
+                                } else {
+                                    ("Selected", ui.visuals().hyperlink_color, palette.control)
+                                };
                                 ui.add(
-                                    egui::Button::new(
-                                        RichText::new("Current").color(palette.success),
-                                    )
-                                    .fill(palette.success_fill)
-                                    .stroke(egui::Stroke::NONE)
-                                    .corner_radius(6.0)
-                                    .sense(egui::Sense::hover()),
+                                    egui::Button::new(RichText::new(text).color(ink))
+                                        .fill(fill)
+                                        .stroke(egui::Stroke::NONE)
+                                        .corner_radius(6.0)
+                                        .sense(egui::Sense::hover()),
                                 );
                             }
                         });
@@ -2109,10 +2278,7 @@ impl Application {
                     ui.horizontal_wrapped(|ui| {
                         for target in targets {
                             let connected = self.monitors.iter().find(|m| &m.path == target);
-                            let name = connected
-                                .map(|m| self.settings.title(m))
-                                .or_else(|| self.settings.aliases.get(target).cloned())
-                                .unwrap_or_else(|| "Unavailable display".into());
+                            let name = self.display_title(target);
                             let unavailable = self.reliable && connected.is_none();
                             egui::Frame::new()
                                 .fill(ui.visuals().extreme_bg_color)
@@ -2136,18 +2302,13 @@ impl Application {
                         let mut chosen = profile.primary.clone();
                         let label = chosen
                             .as_ref()
-                            .map(|path| {
-                                self.monitors
-                                    .iter()
-                                    .find(|m| &m.path == path)
-                                    .map(|m| self.settings.title(m))
-                                    .or_else(|| self.settings.aliases.get(path).cloned())
-                                    .unwrap_or_else(|| "Unavailable display".into())
-                            })
+                            .map(|path| self.display_title(path))
                             .unwrap_or_else(|| "Keep current main if possible".into());
                         ui.add_enabled_ui(!self.busy && self.storage_ok, |ui| {
                             egui::ComboBox::from_id_salt(("profile-primary", &profile.name))
-                                .selected_text(label)
+                                .width(ui.available_width().min(250.0))
+                                .wrap_mode(egui::TextWrapMode::Truncate)
+                                .selected_text(&label)
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(
                                         &mut chosen,
@@ -2155,16 +2316,12 @@ impl Application {
                                         "Keep current main if possible",
                                     );
                                     for path in &profile.targets {
-                                        let name = self
-                                            .monitors
-                                            .iter()
-                                            .find(|m| &m.path == path)
-                                            .map(|m| self.settings.title(m))
-                                            .or_else(|| self.settings.aliases.get(path).cloned())
-                                            .unwrap_or_else(|| "Unavailable display".into());
+                                        let name = self.display_title(path);
                                         ui.selectable_value(&mut chosen, Some(path.clone()), name);
                                     }
-                                });
+                                })
+                                .response
+                                .on_hover_text(label);
                         });
                         if chosen != profile.primary {
                             primary_change = Some((profile.name.clone(), chosen));
@@ -2196,11 +2353,9 @@ impl Application {
             }
         }
     }
-    fn settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("Settings");
-        ui.add_space(8.0);
-        let old = self.settings_draft.preferences.clone();
+    fn window_preferences(&mut self, ui: &mut egui::Ui) {
         ui.checkbox(&mut self.settings_draft.preferences.dark, "Dark appearance");
+        theme::background_picker(ui, &mut self.settings_draft.preferences.background);
         ui.checkbox(
             &mut self.settings_draft.preferences.always_on_top,
             "Always on top",
@@ -2212,6 +2367,9 @@ impl Application {
                 "Close to notification area",
             ),
         );
+    }
+
+    fn startup_preferences(&mut self, ui: &mut egui::Ui) {
         if ui
             .checkbox(&mut self.startup_choice, "Start with Windows")
             .changed()
@@ -2224,9 +2382,40 @@ impl Application {
         );
         ui.checkbox(
             &mut self.settings_draft.preferences.apply_on_start,
-            "Apply selected profile when this app opens",
+            "Apply profile on app launch",
         );
-        if old.dark != self.settings_draft.preferences.dark {
+    }
+
+    fn settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let was_dark = self.settings_draft.preferences.dark;
+        let group =
+            |app: &mut Self, ui: &mut egui::Ui, title: &str, body: fn(&mut Self, &mut egui::Ui)| {
+                egui::Frame::new()
+                    .fill(ui.visuals().window_fill)
+                    .inner_margin(12)
+                    .corner_radius(10)
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.strong(title);
+                        ui.add_space(4.0);
+                        body(app, ui);
+                    });
+            };
+        if ui.available_width() >= 540.0 {
+            ui.columns(2, |columns| {
+                group(self, &mut columns[0], "Window", Self::window_preferences);
+                group(
+                    self,
+                    &mut columns[1],
+                    "Behaviour",
+                    Self::startup_preferences,
+                );
+            });
+        } else {
+            group(self, ui, "Window", Self::window_preferences);
+            group(self, ui, "Behaviour", Self::startup_preferences);
+        }
+        if was_dark != self.settings_draft.preferences.dark {
             Self::set_theme(ctx, self.settings_draft.preferences.dark);
         }
         ui.separator();
@@ -2255,8 +2444,10 @@ impl Application {
             }
             if ui.button("Preview day / night").clicked() {
                 self.footer_runner.preview_cycle();
+                ctx.request_repaint();
             }
         });
+        ui.separator();
         ui.heading("Monitor names");
         let font = egui::TextStyle::Body.resolve(ui.style());
         let label_width = self
@@ -2289,23 +2480,28 @@ impl Application {
                 }
             });
         ui.add_space(10.0);
-        ui.label("Fallback primary when the current primary is disabled");
+        ui.label("Main display if the current one is disabled");
+        let fallback = fallback_label(&self.settings_draft, &self.monitors);
         egui::ComboBox::from_id_salt("fallback")
-            .selected_text(fallback_label(&self.settings_draft, &self.monitors))
+            .width(ui.available_width().min(250.))
+            .wrap_mode(egui::TextWrapMode::Truncate)
+            .selected_text(&fallback)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.settings_draft.fallback, None, "Windows chooses");
                 for m in &self.monitors {
-                    let title = self.settings.title(m);
+                    let title = self.settings_draft.title(m);
                     ui.selectable_value(
                         &mut self.settings_draft.fallback,
                         Some(m.path.clone()),
                         title,
                     );
                 }
-            });
+            })
+            .response
+            .on_hover_text(fallback);
         ui.add_space(14.0);
         if ui
-            .add_enabled(self.storage_ok, egui::Button::new("Save settings"))
+            .add_enabled(self.storage_ok, primary_button(ui, "Save settings"))
             .clicked()
         {
             self.save_settings_page();
@@ -2319,10 +2515,9 @@ impl Application {
             ))
             .weak(),
         );
-        ui.label("Uses Windows’ Segoe UI when available. Fallback fonts, application assets and runtime code are embedded.");
         ui.hyperlink_to(
             "Source repository",
-            "https://github.com/cantwalkwontrun/monitor-switcher-rust",
+            "https://github.com/cantwalkwontrun/SwiMon",
         );
         ui.collapsing("Open-source licences", |ui| {
             ui.label("GPL-3.0-only · Copyright © 2026 SwiMon contributors");
@@ -2356,83 +2551,185 @@ impl Application {
         let fill = ui.visuals().panel_fill;
         egui::Panel::bottom("status")
             .show_separator_line(false)
-            .frame(egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(16, 0)))
+            .frame(
+                egui::Frame::new()
+                    .fill(fill)
+                    .inner_margin(egui::Margin::symmetric(16, 0)),
+            )
             .show(ui, |ui| {
-                if self.busy || self.display_off_due.is_some() || !self.status.is_empty() || self.quarantined {
-                    ui.add_space(5.0);
-                }
-                if self.busy { ui.horizontal(|ui| { ui.spinner(); ui.label("Working…"); }); }
-                if let Some(deadline) = self.display_off_due {
-                    let seconds = if deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(1) { 2 } else { 1 };
-                    ui.label(format!("Turning off displays in {seconds}…"));
-                }
-                if !self.status.is_empty() {
-                    ui.label(RichText::new(&self.status).color(if self.error {
-                        ui.visuals().error_fg_color
-                    } else { ui.visuals().text_color() }));
-                }
-                if self.quarantined {
-                    ui.label(RichText::new("Display changes locked · Check Windows Display Settings before restarting.").color(ui.visuals().warn_fg_color));
-                }
                 let mood = self.footer_mood();
-                self.footer_runner.show(ui, mood, self.settings.preferences.river_location);
+                let countdown = self.display_off_due.is_some();
+                let message = if let Some(deadline) = self.display_off_due {
+                    if deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(1) {
+                        "Displays off in 2s"
+                    } else {
+                        "Displays off in 1s"
+                    }
+                } else if self.quarantined {
+                    "Display changes locked. Check Windows Display Settings before restarting."
+                } else if !self.status.is_empty() {
+                    &self.status
+                } else if self.busy {
+                    "Checking displays…"
+                } else {
+                    ""
+                };
+                let speech = (!message.is_empty()).then_some(pixel_runner::Speech {
+                    text: message,
+                    countdown,
+                    warning: !countdown && (self.quarantined || self.error),
+                });
+                self.footer_runner.background = self.live_background();
+                if self.footer_runner.show(
+                    ui,
+                    mood,
+                    self.settings.preferences.river_location,
+                    speech,
+                ) {
+                    self.cancel_display_sleep(ui.ctx());
+                }
             });
     }
+    fn retry_detection_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if !self.reliable {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Could not verify displays. Retry detection, then review your choices.",
+            );
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Retry detection"))
+                .clicked()
+            {
+                // Refresh the list only. Never replay the failed request.
+                self.set_status("", false);
+                self.manual_refresh(ctx);
+            }
+        }
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context) {
+        let screen = ctx.content_rect().size();
+        let width = (screen.x - 60.).clamp(280., 410.);
         if self.save_dialog {
             egui::Modal::new(egui::Id::new("save_profile")).show(ctx, |ui| {
+                ui.set_width(width);
                 ui.heading("Save enabled monitors");
-                ui.label("Save the enabled monitors and optionally their main display. Windows controls the arrangement.");
-                ui.add(egui::TextEdit::singleline(&mut self.save_name).char_limit(100));
+                self.retry_detection_ui(ui, ctx);
+                ui.label("Windows keeps your display arrangement.");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.save_name)
+                        .char_limit(100)
+                        .hint_text("Profile name")
+                        .desired_width(width),
+                );
                 ui.horizontal(|ui| {
                     ui.label("Main display:");
-                    let label = save_primary_label(self.save_primary.as_deref(), &self.settings, &self.monitors);
-                    egui::ComboBox::from_id_salt("save-profile-primary").selected_text(label).show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.save_primary, None, "Keep current main if possible");
-                        for monitor in self.monitors.iter().filter(|m| m.active) {
-                            ui.selectable_value(&mut self.save_primary, Some(monitor.path.clone()), self.settings.title(monitor));
-                        }
-                    });
+                    let label = save_primary_label(
+                        self.save_primary.as_deref(),
+                        &self.settings,
+                        &self.monitors,
+                    );
+                    egui::ComboBox::from_id_salt("save-profile-primary")
+                        .width(ui.available_width())
+                        .wrap_mode(egui::TextWrapMode::Truncate)
+                        .selected_text(&label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut self.save_primary,
+                                None,
+                                "Keep current main if possible",
+                            );
+                            for monitor in self.monitors.iter().filter(|m| m.active) {
+                                ui.selectable_value(
+                                    &mut self.save_primary,
+                                    Some(monitor.path.clone()),
+                                    self.settings.title(monitor),
+                                );
+                            }
+                        })
+                        .response
+                        .on_hover_text(label);
                 });
-                let exists = self.settings.profiles.iter().any(|p| profile_names_equal(&p.name, self.save_name.trim()));
+                let exists = self
+                    .settings
+                    .profiles
+                    .iter()
+                    .any(|p| profile_names_equal(&p.name, self.save_name.trim()));
+                let valid_main = self
+                    .save_primary
+                    .as_ref()
+                    .is_none_or(|path| self.monitors.iter().any(|m| m.active && &m.path == path));
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(profile_name_valid(self.save_name.trim()) && self.reliable && !self.busy && self.storage_ok, primary_button(ui, if exists { "Replace profile" } else { "Save profile" })).clicked() {
+                    if ui
+                        .add_enabled(
+                            valid_main
+                                && profile_name_valid(self.save_name.trim())
+                                && self.reliable
+                                && !self.busy
+                                && self.storage_ok,
+                            primary_button(
+                                ui,
+                                if exists {
+                                    "Replace profile"
+                                } else {
+                                    "Save profile"
+                                },
+                            ),
+                        )
+                        .clicked()
+                    {
                         match active_geometry(&self.monitors) {
-                            Ok(baseline) => self.preflight(PreflightAction::Save { name: self.save_name.clone(), primary: self.save_primary.clone(), baseline }, ctx),
+                            Ok(baseline) => self.preflight(
+                                PreflightAction::Save {
+                                    name: self.save_name.clone(),
+                                    primary: self.save_primary.clone(),
+                                    baseline,
+                                },
+                                ctx,
+                            ),
                             Err(error) => self.report(error, true),
                         }
                     }
-                    if ui.button("Cancel").clicked() { self.save_dialog = false; }
+                    if ui.button("Cancel").clicked() {
+                        self.save_dialog = false;
+                    }
                 });
             });
         }
         if let Some(targets) = self.pending.clone() {
             egui::Modal::new(egui::Id::new("confirm_apply")).show(ctx, |ui| {
+                ui.set_width(width);
                 ui.heading("Apply monitor profile?");
-                ui.label("This will change which monitors are enabled.");
-                for m in &self.monitors {
-                    let enabled = targets.contains(&m.path);
-                    if enabled != m.active {
-                        ui.label(format!(
-                            "{}: {}",
-                            if enabled { "Enable" } else { "Disable" },
-                            self.settings.title(m)
-                        ));
-                    }
+                self.retry_detection_ui(ui, ctx);
+                let present = self.targets_present(&targets);
+                if !present {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        "A required display was disconnected. Cancel and refresh before applying.",
+                    );
                 }
-                if let Some(path) = &self.pending_primary {
-                    let title = self
-                        .monitors
-                        .iter()
-                        .find(|m| &m.path == path)
-                        .map(|m| self.settings.title(m))
-                        .unwrap_or_else(|| "Unavailable display".into());
-                    ui.label(format!("Main display: {title}"));
+                let changes = self.profile_changes(&targets, self.pending_primary.as_deref());
+                let changed = !changes.is_empty();
+                if !changed && self.reliable {
+                    ui.label("These displays already match. No changes needed.");
+                } else if self.reliable {
+                    egui::ScrollArea::vertical()
+                        .max_height((screen.y - 190.).clamp(64., 320.))
+                        .show(ui, |ui| {
+                            for line in changes {
+                                ui.label(line);
+                            }
+                        });
                 }
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
-                            !self.busy && self.reliable && !self.quarantined && self.storage_ok,
+                            changed
+                                && present
+                                && !self.busy
+                                && self.reliable
+                                && !self.quarantined
+                                && self.storage_ok,
                             egui::Button::new("Apply"),
                         )
                         .clicked()
@@ -2459,10 +2756,23 @@ impl Application {
         }
         if let Some(name) = self.delete_profile.clone() {
             egui::Modal::new(egui::Id::new("delete_profile")).show(ctx, |ui| {
-                ui.heading(format!("Delete '{name}'?"));
+                ui.set_width(width);
+                ui.heading("Delete profile?");
+                ui.add(egui::Label::new(RichText::new(&name).strong()).truncate())
+                    .on_hover_text(&name);
                 ui.label(
                     "This deletes the saved profile. Your Windows display setup is unchanged.",
                 );
+                if self.settings.preferences.apply_on_start && self.settings.selected == name {
+                    if let Some(next) = self.settings.profiles.iter().find(|p| p.name != name) {
+                        ui.label(format!(
+                            "SwiMon will try to apply ‘{}’ next time it starts.",
+                            next.name
+                        ));
+                    } else {
+                        ui.label("No saved profile will be available at startup.");
+                    }
+                }
                 ui.horizontal(|ui| {
                     if ui
                         .add_enabled(
@@ -2549,16 +2859,20 @@ impl eframe::App for Application {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().inner_margin(16.0))
             .show(ui, |ui| {
-                theme::paint_workspace_background(ui);
+                theme::paint_workspace_background(ui, self.live_background());
                 if matches!(self.tab, Tab::Monitors | Tab::Profiles) {
                     self.profile_strip(ui, &ctx);
                     ui.separator();
                     ui.horizontal(|ui| {
+                        if ui.available_width() < 500. {
+                            ui.spacing_mut().button_padding.x = 7.;
+                            ui.spacing_mut().item_spacing.x = 7.;
+                        }
                         if ui
                             .add_enabled(!self.busy, egui::Button::new("Refresh"))
                             .clicked()
                         {
-                            self.scan(&ctx);
+                            self.manual_refresh(&ctx);
                         }
                         if ui
                             .add_enabled(
@@ -2568,7 +2882,7 @@ impl eframe::App for Application {
                             .clicked()
                         {
                             self.save_name = self.settings.selected.clone();
-                            self.save_primary = current_primary(&self.monitors);
+                            self.save_primary = current_primary(&self.monitors).map(str::to_owned);
                             self.save_dialog = true;
                         }
                         if self.tab == Tab::Profiles
@@ -3246,7 +3560,7 @@ mod tests {
                 },
                 |ui| {
                     egui::CentralPanel::default().show(ui, |ui| {
-                        let (response, height) =
+                        let (response, height, _) =
                             app.monitor_card(ui, ctx, &monitor, ui.available_width());
                         app.monitor_card_height = height.max(MONITOR_CARD_HEIGHT);
                         card = response.rect;
@@ -3674,6 +3988,7 @@ mod tests {
     #[test]
     fn detection_failures_retry_a_bounded_number_of_times() {
         let mut app = application();
+        app.startup_pending = true;
         app.dir = PathBuf::from("NUL");
         app.display_notifications = true;
         let ctx = egui::Context::default();
@@ -3687,6 +4002,7 @@ mod tests {
                 .unwrap();
             app.events(&ctx);
             assert_eq!(app.detection_failures, failure);
+            assert_eq!(app.startup_pending, failure <= 3);
             assert_eq!(app.display_change_due.is_some(), failure <= 3);
             assert!(!app.reliable);
         }
@@ -3969,17 +4285,6 @@ mod tests {
             Option<String>,
             Option<egui::Rect>,
         );
-        fn label_rect(shape: &egui::epaint::Shape, text: &str) -> Option<egui::Rect> {
-            match shape {
-                egui::epaint::Shape::Text(shape) if shape.galley.text() == text => {
-                    Some(shape.galley.rect.translate(shape.pos.to_vec2()))
-                }
-                egui::epaint::Shape::Vec(shapes) => {
-                    shapes.iter().find_map(|shape| label_rect(shape, text))
-                }
-                _ => None,
-            }
-        }
         fn draw(app: &Application, ctx: &egui::Context, events: Vec<egui::Event>) -> MenuGeometry {
             let mut responses = Vec::new();
             let mut selected = None;
@@ -4144,6 +4449,58 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn focused_display_opens_its_own_menu_from_the_keyboard() {
+        for disabled in [false, true] {
+            let mut app = application();
+            app.monitors[0].geometry = Some(Geometry {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                rotation: 1,
+            });
+            connect_disabled_display(&mut app);
+            let ctx = egui::Context::default();
+            let mut target = egui::Id::NULL;
+            let mut render = |events, focus| {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        target = if disabled {
+                            egui::Id::new(("diagram-disabled-monitor", &app.monitors[1].path))
+                        } else {
+                            ui.id().with(("diagram-monitor", &app.monitors[0].path))
+                        };
+                        if focus {
+                            ctx.memory_mut(|m| m.request_focus(target));
+                        }
+                        assert!(app.topology(ui).is_none());
+                    },
+                );
+                let label = if disabled {
+                    "Enable display"
+                } else {
+                    "Disable display"
+                };
+                let visible = output
+                    .shapes
+                    .iter()
+                    .any(|s| label_rect(&s.shape, label).is_some());
+                output.drop_without_applying_deltas();
+                visible
+            };
+            assert!(!render(vec![], true));
+            render(vec![key_press(egui::Key::Enter)], false);
+            assert!(render(vec![], false));
+            render(vec![key_press(egui::Key::Escape)], false);
+            assert!(!render(vec![], false));
         }
     }
 
@@ -4377,6 +4734,166 @@ mod tests {
     }
 
     #[test]
+    fn preflight_preserves_disabled_names_but_drops_disconnected_devices() {
+        let mut app = application();
+        app.monitors[0].geometry = Some(Geometry {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            rotation: 1,
+        });
+        connect_disabled_display(&mut app);
+        app.monitors[1].name = "Studio panel".into();
+        let mut fresh = app.monitors.clone();
+        fresh[1].name = "Connected monitor".into();
+        fresh[1].device.clear();
+        fresh[1].geometry = None;
+        let path = fresh[1].path.clone();
+        app.settings.order = vec![path.clone()];
+        // The dialog was cancelled while the query ran: only update inventory.
+        let action = PreflightAction::Save {
+            name: "Draft".into(),
+            primary: None,
+            baseline: active_geometry(&fresh).unwrap(),
+        };
+        app.tx
+            .send(WorkerEvent::Checked(action, Ok(fresh)))
+            .unwrap();
+        let ctx = egui::Context::default();
+        app.events(&ctx);
+        assert_eq!(app.monitors[0].path, path);
+        assert_eq!(app.monitors[0].name, "Studio panel");
+        let remaining = vec![app.monitors[1].clone()];
+        app.tx.send(WorkerEvent::Detected(Ok(remaining))).unwrap();
+        app.events(&ctx);
+        assert_eq!(app.monitors.len(), 1);
+        assert_ne!(app.monitors[0].path, path);
+    }
+
+    #[test]
+    fn profile_dialog_controls_stay_visible_on_small_desktops() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(480., 300.));
+        for action in ["Apply", "Save profile", "Delete profile"] {
+            let ctx = egui::Context::default();
+            Application::configure_egui(&ctx);
+            let mut app = application();
+            let base = app.monitors[0].clone();
+            app.monitors = (0..40)
+                .map(|i| Monitor {
+                    path: format!("SCREEN-{i}"),
+                    name: format!("{} {i}", "Panel".repeat(20)),
+                    active: true,
+                    ..base.clone()
+                })
+                .collect();
+            match action {
+                "Apply" => app.pending = Some(BTreeSet::from([app.monitors[0].path.clone()])),
+                "Save profile" => {
+                    app.save_dialog = true;
+                    app.save_name = "W".repeat(100);
+                    app.save_primary = Some(app.monitors[0].path.clone());
+                    app.reliable = false;
+                }
+                _ => app.delete_profile = Some("W".repeat(100)),
+            }
+            let render = |app: &mut Application| {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |_| app.dialogs(&ctx),
+                )
+            };
+            for _ in 0..3 {
+                render(&mut app).drop_without_applying_deltas();
+            }
+            let mut out = render(&mut app);
+            out.textures_delta.clear();
+            for label in [action, "Cancel"] {
+                let rect = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| label_rect(&s.shape, label))
+                    .unwrap_or_else(|| panic!("missing {label} for {action}"));
+                assert!(screen.contains_rect(rect), "{action} {label}: {rect:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn failed_checks_retain_choices_and_retry_only_detects() {
+        for saving in [true, false] {
+            let mut app = application();
+            app.dir = PathBuf::from("NUL");
+            app.monitors[0].geometry = Some(Geometry {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                rotation: 1,
+            });
+            let ctx = egui::Context::default();
+            let baseline = active_geometry(&app.monitors).unwrap();
+            let targets = active_set(&app.monitors);
+            let profiles = app.settings.profiles.clone();
+            let action = if saving {
+                app.save_dialog = true;
+                app.save_name = "Draft".into();
+                app.save_primary = Some(app.monitors[0].path.clone());
+                PreflightAction::Save {
+                    name: app.save_name.clone(),
+                    primary: app.save_primary.clone(),
+                    baseline,
+                }
+            } else {
+                app.pending = Some(targets.clone());
+                app.pending_name = "Work".into();
+                PreflightAction::Apply {
+                    targets: targets.clone(),
+                    name: app.pending_name.clone(),
+                    primary: None,
+                    baseline,
+                }
+            };
+            app.busy = true;
+            app.tx
+                .send(WorkerEvent::Checked(action, Err("temporary error".into())))
+                .unwrap();
+            app.events(&ctx);
+            assert!(!app.reliable && !app.busy);
+            let retry_visible = |app: &mut Application| {
+                let render = |app: &mut Application| {
+                    let mut output = ctx.run_ui(Default::default(), |_| app.dialogs(&ctx));
+                    output.textures_delta.clear();
+                    output
+                };
+                let _ = render(app);
+                render(app)
+                    .shapes
+                    .iter()
+                    .any(|s| label_rect(&s.shape, "Retry detection").is_some())
+            };
+            assert!(retry_visible(&mut app));
+            app.tx
+                .send(WorkerEvent::Detected(Ok(app.monitors.clone())))
+                .unwrap();
+            app.events(&ctx);
+            assert!(app.reliable && !app.busy && !retry_visible(&mut app));
+            assert_eq!(app.settings.profiles, profiles);
+            if saving {
+                assert!(app.save_dialog);
+                assert_eq!(app.save_name, "Draft");
+                assert_eq!(app.save_primary.as_ref(), Some(&app.monitors[0].path));
+            } else {
+                assert_eq!(app.pending, Some(targets));
+                assert_eq!(app.pending_name, "Work");
+            }
+        }
+    }
+
+    #[test]
     fn save_preflight_rejects_changed_display_geometry() {
         let mut app = application();
         app.dir = PathBuf::from("NUL");
@@ -4523,9 +5040,124 @@ mod tests {
         assert!(!app.can_apply());
     }
 
+    fn connect_disabled_display(app: &mut Application) {
+        let path = app.settings.profiles[1]
+            .targets
+            .iter()
+            .find(|path| **path != app.monitors[0].path)
+            .unwrap()
+            .clone();
+        app.monitors.push(Monitor {
+            path,
+            active: false,
+            ..app.monitors[0].clone()
+        });
+    }
+
+    #[test]
+    fn profile_preview_describes_changes_and_never_shows_hardware_ids() {
+        let mut app = application();
+        let first = app.monitors[0].path.clone();
+        app.monitors[0].geometry = Some(Geometry {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            rotation: 1,
+        });
+        app.settings.aliases.insert(first.clone(), "Desk".into());
+        let path = app.settings.profiles[1]
+            .targets
+            .iter()
+            .find(|p| **p != first)
+            .unwrap()
+            .clone();
+        let targets = BTreeSet::from([path.clone()]);
+        assert_eq!(
+            app.profile_changes(&targets, Some(&path)),
+            ["Reconnect: Unavailable display"]
+        );
+        app.settings.aliases.insert(path.clone(), "TV".into());
+        assert_eq!(
+            app.profile_changes(&targets, Some(&path)),
+            ["Reconnect: TV"]
+        );
+        connect_disabled_display(&mut app);
+        assert_eq!(
+            app.profile_changes(&targets, Some(&path)),
+            ["Disable: Desk", "Enable: TV", "Main display: TV"]
+        );
+        assert!(
+            app.profile_changes(&BTreeSet::from([first.clone()]), Some(&first))
+                .is_empty()
+        );
+        app.monitors[1].active = true;
+        assert_eq!(
+            app.profile_changes(&active_set(&app.monitors), Some(&path)),
+            ["Main display: TV"]
+        );
+    }
+
+    #[test]
+    fn profile_hint_never_prompts_for_a_disabled_apply_button() {
+        let mut app = application();
+        let palette = theme::Palette::new(true);
+        assert_eq!(app.profile_hint(palette).0, "Current profile");
+        app.settings.selected = "Default".into();
+        assert!(!app.can_apply());
+        assert_eq!(app.profile_hint(palette).0, "Reconnect missing displays");
+        connect_disabled_display(&mut app);
+        assert!(app.can_apply());
+        assert!(app.profile_hint(palette).0.contains("Click Apply"));
+        app.quarantined = true;
+        assert_eq!(app.profile_hint(palette).0, "Display changes locked");
+        app.quarantined = false;
+        app.settings.profiles.clear();
+        assert!(app.profile_hint(palette).0.contains("Save current set"));
+        app.storage_ok = false;
+        assert_eq!(app.profile_hint(palette).0, "Settings unavailable");
+    }
+
+    #[test]
+    fn profile_strip_keeps_apply_visible_with_long_names() {
+        for width in [448.0, 608.0] {
+            let ctx = egui::Context::default();
+            Application::configure_egui(&ctx);
+            let mut app = application();
+            app.settings.selected = "W".repeat(100);
+            app.settings.profiles[0].name = app.settings.selected.clone();
+            let output = ctx.run_ui(Default::default(), |ui| {
+                ui.set_width(width);
+                let right = ui.max_rect().right();
+                app.profile_strip(ui, &ctx);
+                assert!(ui.min_rect().right() <= right + 1.0);
+            });
+            let centre = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                            Some(text.pos.y + text.galley.size().y / 2.0)
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let offset = centre("Current profile") - centre("Apply profile");
+            if width > 600.0 {
+                assert!(offset.abs() < 2.0);
+            } else {
+                assert!(offset > 12.0);
+            }
+            output.drop_without_applying_deltas();
+        }
+    }
+
     #[test]
     fn apply_availability_tracks_membership_busy_state_and_detection_failures() {
         let mut app = application();
+        connect_disabled_display(&mut app);
         assert!(!app.can_apply());
         app.settings.selected = "Default".into();
         assert!(app.can_apply());
@@ -4645,6 +5277,7 @@ mod tests {
     fn queued_commands_are_ignored_after_shutdown_begins() {
         for waiting in [false, true] {
             let mut app = application();
+            connect_disabled_display(&mut app);
             app.dir = PathBuf::from("NUL");
             app.settings.selected = "Default".into();
             assert!(app.can_apply());
@@ -4726,6 +5359,58 @@ mod tests {
         app.background_logic(&ctx);
         assert_eq!(app.status, "New error");
         assert!(app.error);
+    }
+
+    #[test]
+    fn pressing_cancel_on_the_deadline_prevents_sleep() {
+        let mut app = application();
+        let ctx = egui::Context::default();
+        app.turn_off_displays(&ctx);
+        let due = app.display_off_due.unwrap();
+        let pos = egui::pos2(120., 80.);
+        app.footer_runner.cancel_rect = Some(egui::Rect::from_center_size(pos, Vec2::splat(30.)));
+        let raw = egui::RawInput {
+            events: vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |_| {
+            app.process_display_off(due, &ctx, || panic!("cancelled"))
+        })
+        .drop_without_applying_deltas();
+        assert!(app.display_off_due.is_none());
+    }
+    #[test]
+    fn escape_cancels_sleep_even_on_the_deadline_frame() {
+        let mut app = application();
+        let ctx = egui::Context::default();
+        app.turn_off_displays(&ctx);
+        let due = app.display_off_due.unwrap();
+        let raw = egui::RawInput {
+            events: vec![key_press(egui::Key::Escape)],
+            ..Default::default()
+        };
+        ctx.run_ui(raw, |_| {
+            app.process_display_off(due, &ctx, || panic!("Escape must prevent display sleep"));
+        })
+        .drop_without_applying_deltas();
+        assert!(app.display_off_due.is_none());
+        assert!(app.status.contains("cancelled"));
+        assert!(app.status_expires.is_some());
+    }
+
+    fn key_press(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }
     }
 
     #[test]
@@ -4909,6 +5594,11 @@ mod tests {
     #[test]
     fn saving_a_profile_selection_does_not_save_unconfirmed_settings() {
         let mut app = application();
+        app.tab = Tab::Settings;
+        app.settings_draft.preferences.background = 30;
+        assert_eq!(app.live_background(), 30);
+        app.tab = Tab::Monitors;
+        assert_eq!(app.live_background(), 0);
         app.settings_draft.preferences.confirm_disabling = false;
         app.settings_draft.preferences.apply_on_start = true;
         app.dir =
@@ -4919,8 +5609,58 @@ mod tests {
         let (saved, _) = store::load(&app.dir).unwrap();
         assert!(saved.preferences.confirm_disabling);
         assert!(!saved.preferences.apply_on_start);
+        assert_eq!(saved.preferences.background, 0);
         std::fs::remove_dir_all(&app.dir).unwrap();
     }
+    fn label_rect(shape: &egui::epaint::Shape, text: &str) -> Option<egui::Rect> {
+        match shape {
+            egui::epaint::Shape::Text(shape) if shape.galley.text() == text => {
+                Some(shape.galley.rect.translate(shape.pos.to_vec2()))
+            }
+            egui::epaint::Shape::Vec(shapes) => {
+                shapes.iter().find_map(|shape| label_rect(shape, text))
+            }
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn settings_groups_stack_on_narrow_windows() {
+        for width in [448., 540., 608.] {
+            let mut app = application();
+            let ctx = egui::Context::default();
+            Application::configure_egui(&ctx);
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 900.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.settings_ui(ui, &ctx),
+            );
+            let rect = |label| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|s| label_rect(&s.shape, label))
+                    .unwrap()
+            };
+            let window = rect("Window");
+            let behaviour = rect("Behaviour");
+            if width >= 540. {
+                assert_eq!(behaviour.top(), window.top());
+                assert!(behaviour.left() > window.right());
+            } else {
+                assert!(behaviour.top() > rect("Close to notification area").bottom());
+            }
+            assert!(rect("Confirm before disabling monitors").right() <= width);
+            assert!(rect("Save settings").bottom() < rect("Source repository").top());
+            output.drop_without_applying_deltas();
+        }
+    }
+
     #[test]
     fn opening_settings_leaves_unnamed_monitors_out_of_the_alias_map() {
         let mut app = application();
@@ -5021,6 +5761,14 @@ mod tests {
         assert!(!app.settings_draft.preferences.dark);
         assert!(app.settings_draft.preferences.apply_on_start);
         assert!(app.settings_draft.aliases.contains_key("unsaved"));
+        app.settings.preferences.apply_on_start = true;
+        app.startup_pending = true;
+        app.toggle_preference(tray_menu::Preference::ApplyOnStart);
+        assert!(!app.startup_pending);
+        app.startup_pending = true;
+        app.busy = true; // Don't start a real hardware scan in this test.
+        app.manual_refresh(&egui::Context::default());
+        assert!(!app.startup_pending);
         std::fs::remove_dir_all(&app.dir).unwrap();
     }
     #[test]
@@ -5123,7 +5871,57 @@ mod tests {
         output.drop_without_applying_deltas();
     }
     #[test]
-    fn riverbank_meets_workspace_without_an_empty_bar_and_leaves_room_for_status() {
+    fn speech_counts_down_inside_the_bank_and_click_cancels() {
+        let ctx = egui::Context::default();
+        let mut app = application();
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(480., 600.));
+        let draw = |app: &mut Application, events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(window),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.status_bar(ui),
+            );
+            out.textures_delta.clear();
+            out.shapes
+        };
+        draw(&mut app, vec![]);
+        app.turn_off_displays(&ctx);
+        for (ms, label) in [(1900, "Displays off in 2s"), (850, "Displays off in 1s")] {
+            app.display_off_due = Some(Instant::now() + Duration::from_millis(ms));
+            let shapes = draw(&mut app, vec![]);
+            let rect = shapes
+                .iter()
+                .find_map(|s| label_rect(&s.shape, label))
+                .unwrap();
+            assert!(window.contains_rect(rect));
+            assert!(rect.top() >= window.bottom() - pixel_runner::FOOTER_LANE_HEIGHT as f32);
+            if ms == 850 {
+                let pos = rect.center();
+                for pressed in [true, false] {
+                    draw(
+                        &mut app,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Default::default(),
+                            },
+                        ],
+                    );
+                }
+            }
+        }
+        assert!(app.display_off_due.is_none());
+        assert!(app.status.contains("cancelled"));
+    }
+
+    #[test]
+    fn riverbank_meets_workspace_even_when_a_status_is_visible() {
         for dark in [false, true] {
             for status in ["", "Settings saved."] {
                 let ctx = egui::Context::default();
@@ -5177,21 +5975,9 @@ mod tests {
                 assert_eq!(bank.1.y, window.bottom());
                 assert_eq!(bank.1.y - bank.0.y, pixel_runner::FOOTER_LANE_HEIGHT as f32);
                 assert!(bank.2.contains(bank.0) && bank.2.contains(bank.1));
-                if status.is_empty() {
-                    assert_eq!(
-                        bank.0.y, workspace_bottom,
-                        "No separator or margin above the scenery"
-                    );
-                } else {
-                    assert!(
-                        bank.0.y > workspace_bottom,
-                        "Status keeps its own row above the scenery"
-                    );
-                    let text_bottom = text_bottom.expect("visible status text");
-                    assert!(
-                        text_bottom <= bank.0.y,
-                        "Status text must not overlap the riverbank"
-                    );
+                assert_eq!(bank.0.y, workspace_bottom);
+                if !status.is_empty() {
+                    assert!(text_bottom.expect("visible status text") > workspace_bottom);
                 }
             }
         }

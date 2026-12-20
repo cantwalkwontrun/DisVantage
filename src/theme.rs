@@ -1,7 +1,7 @@
 //! Shared, opaque colours for the application and native tray menu.
 use eframe::egui::{self, Color32, Rect, Stroke, pos2, vec2};
 use std::sync::{
-    OnceLock,
+    Arc, OnceLock,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -92,28 +92,211 @@ impl Palette {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct Tone(u32, u32);
+impl Tone {
+    fn colour(self, dark: bool) -> Color32 {
+        let [_, r, g, b] = if dark { self.0 } else { self.1 }.to_be_bytes();
+        Color32::from_rgb(r, g, b)
+    }
+}
+const INDIGO: Tone = Tone(0x2b315b, 0xdce3fc);
+const TEAL: Tone = Tone(0x18343e, 0xdcf0f1);
+const BLUE: Tone = Tone(0x173560, 0xd7e9ff);
+const MOSS: Tone = Tone(0x203a2b, 0xe2f3dc);
+const PLUM: Tone = Tone(0x412558, 0xefe1ff);
+const ROSE: Tone = Tone(0x502339, 0xffdfea);
+const AMBER: Tone = Tone(0x463019, 0xffeed4);
+const SLATE: Tone = Tone(0x273342, 0xe1e9f1);
+const BASE: Tone = Tone(0x13161f, 0xf5f7fb);
+
+struct Preset(&'static str, Tone, Tone);
+impl Preset {
+    fn solid(&self) -> bool {
+        self.1 == self.2
+    }
+}
+// Append only: indices are persisted in user settings.
+const PRESETS: &[Preset] = &[
+    Preset("Riverlight", INDIGO, TEAL),
+    Preset("Glacier", BLUE, SLATE),
+    Preset("Sunset", ROSE, AMBER),
+    Preset("Lagoon", TEAL, BLUE),
+    Preset("Orchid", PLUM, ROSE),
+    Preset("Woodland", MOSS, TEAL),
+    Preset("Dusk", PLUM, INDIGO),
+    Preset("Embers", AMBER, SLATE),
+    Preset("Northern lights", MOSS, PLUM),
+    Preset("Heather", SLATE, PLUM),
+    Preset("Deep ocean", BLUE, INDIGO),
+    Preset("Apricot", AMBER, ROSE),
+    Preset("Bluebell", INDIGO, MOSS),
+    Preset("Tidepool", TEAL, SLATE),
+    Preset("Wild rose", ROSE, MOSS),
+    Preset("Golden hour", AMBER, BLUE),
+    Preset("Storm", SLATE, INDIGO),
+    Preset("Iris", BLUE, PLUM),
+    Preset("Mulberry", ROSE, INDIGO),
+    Preset("Evergreen", MOSS, SLATE),
+    Preset("Twilight", INDIGO, AMBER),
+    Preset("Sunrise", BLUE, ROSE),
+    Preset("Peacock", TEAL, PLUM),
+    Preset("Harvest", MOSS, AMBER),
+    Preset("Neutral", BASE, BASE),
+    Preset("Slate", SLATE, SLATE),
+    Preset("Indigo", INDIGO, INDIGO),
+    Preset("Ocean", BLUE, BLUE),
+    Preset("Pine", TEAL, TEAL),
+    Preset("Moss", MOSS, MOSS),
+    Preset("Plum", PLUM, PLUM),
+    Preset("Rose", ROSE, ROSE),
+];
+fn choice(id: u8) -> &'static Preset {
+    PRESETS.get(id as usize).unwrap_or(&PRESETS[0])
+}
+
+pub fn background_picker(ui: &mut egui::Ui, selected: &mut u8) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Background");
+        egui::ComboBox::from_id_salt("workspace-preset")
+            .selected_text(choice(*selected).0)
+            .width(152.)
+            .height(310.)
+            .show_ui(ui, |ui| {
+                let dark = ui.visuals().dark_mode;
+                for (i, preset) in PRESETS.iter().enumerate() {
+                    if i == 0 {
+                        ui.strong("Gradients");
+                    }
+                    if i == 24 {
+                        ui.separator();
+                        ui.strong("Solid colours");
+                    }
+                    ui.horizontal(|ui| {
+                        let (rect, swatch) =
+                            ui.allocate_exact_size(vec2(30., 18.), egui::Sense::click());
+                        if ui.is_rect_visible(rect) {
+                            ui.painter()
+                                .add(egui::Shape::mesh(workspace_mesh(rect, dark, i as u8)));
+                            ui.painter().rect_stroke(
+                                rect,
+                                1.,
+                                Stroke::new(
+                                    1.,
+                                    ui.visuals().widgets.noninteractive.bg_stroke.color,
+                                ),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        let label = ui.selectable_label(*selected == i as u8, preset.0);
+                        if label.clicked()
+                            || swatch
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                        {
+                            *selected = i as u8;
+                            ui.ctx().request_repaint();
+                            ui.close();
+                        }
+                    });
+                }
+            });
+    });
+}
+
+// Use the exact workspace edge samples. Fade premultiplied colour over
+// the first few sky rows, leaving scenery, speech and sprites untouched.
+pub fn blend_sky(painter: &egui::Painter, lane: Rect, dark: bool, background: u8) {
+    let key = egui::Id::new("riverbank-transition");
+    let cached = painter
+        .ctx()
+        .data(|d| d.get_temp::<(Rect, bool, u8, Arc<egui::Mesh>)>(key));
+    let mesh = match cached {
+        Some((bounds, night, choice, mesh))
+            if (bounds, night, choice) == (lane, dark, background) =>
+        {
+            mesh
+        }
+        _ => {
+            let mesh = Arc::new(sky_mesh(lane, dark, background));
+            painter
+                .ctx()
+                .data_mut(|d| d.insert_temp(key, (lane, dark, background, mesh.clone())));
+            mesh
+        }
+    };
+    painter.add(egui::Shape::Mesh(mesh));
+}
+
+fn sky_mesh(lane: Rect, dark: bool, background: u8) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    for column in 0..=STEPS {
+        let x = column as f32 / STEPS as f32;
+        let start = lane.left_top() + vec2(x * lane.width(), 0.);
+        let colour = workspace_colour(dark, background, x, 1.);
+        for (dy, opacity) in [(0., 1.), (2., 0.9), (6., 0.5), (10., 0.1), (13., 0.)] {
+            mesh.colored_vertex(start + vec2(0., dy), colour.gamma_multiply(opacity));
+        }
+        if column > 0 {
+            for i in 0..4 {
+                let a = (column - 1) * 5 + i;
+                mesh.add_triangle(a, a + 5, a + 1);
+                mesh.add_triangle(a + 1, a + 5, a + 6);
+            }
+        }
+    }
+    mesh
+}
+
 /// Paint behind the work area without taking up space or requesting a repaint.
-pub fn paint_workspace_background(ui: &egui::Ui) {
+pub fn paint_workspace_background(ui: &egui::Ui, background: u8) {
     let rect = ui.clip_rect();
     if !rect.is_finite() || !rect.is_positive() {
         return;
     }
-    ui.painter().add(egui::Shape::mesh(workspace_mesh(
+    ui.painter().add(egui::Shape::Mesh(cached_workspace(
+        ui.ctx(),
         rect,
         ui.visuals().dark_mode,
+        background,
     )));
 }
 
-fn workspace_mesh(rect: Rect, dark: bool) -> egui::Mesh {
-    const STEPS: u32 = 8;
+// Keep just the most recent size: expanding cards can generate many intermediate sizes.
+fn cached_workspace(
+    ctx: &egui::Context,
+    rect: Rect,
+    dark: bool,
+    background: u8,
+) -> Arc<egui::Mesh> {
+    let id = egui::Id::new("workspace-background");
+    if let Some((bounds, night, choice, mesh)) =
+        ctx.data(|data| data.get_temp::<(Rect, bool, u8, Arc<egui::Mesh>)>(id))
+        && bounds == rect
+        && night == dark
+        && choice == background
+    {
+        return mesh;
+    }
+    let mesh = Arc::new(workspace_mesh(rect, dark, background));
+    ctx.data_mut(|data| data.insert_temp(id, (rect, dark, background, Arc::clone(&mesh))));
+    mesh
+}
+
+const STEPS: u32 = 8;
+fn workspace_mesh(rect: Rect, dark: bool, background: u8) -> egui::Mesh {
     let mut mesh = egui::Mesh::default();
+    if choice(background).solid() {
+        mesh.add_colored_rect(rect, workspace_colour(dark, background, 0., 0.));
+        return mesh;
+    }
     for row in 0..=STEPS {
         for column in 0..=STEPS {
             let x = column as f32 / STEPS as f32;
             let y = row as f32 / STEPS as f32;
             mesh.colored_vertex(
                 rect.min + vec2(x * rect.width(), y * rect.height()),
-                workspace_colour(dark, x, y),
+                workspace_colour(dark, background, x, y),
             );
             if row < STEPS && column < STEPS {
                 let top = row * (STEPS + 1) + column;
@@ -145,16 +328,14 @@ fn workspace_mesh(rect: Rect, dark: bool) -> egui::Mesh {
     mesh
 }
 
-fn workspace_colour(dark: bool, x: f32, y: f32) -> Color32 {
+fn workspace_colour(dark: bool, background: u8, x: f32, y: f32) -> Color32 {
     let base = Palette::new(dark).background;
-    let (indigo, teal) = if dark {
-        (Color32::from_rgb(43, 49, 91), Color32::from_rgb(24, 52, 62))
-    } else {
-        (
-            Color32::from_rgb(220, 227, 252),
-            Color32::from_rgb(220, 240, 241),
-        )
-    };
+    let preset = choice(background);
+    let indigo = preset.1.colour(dark);
+    let teal = preset.2.colour(dark);
+    if preset.solid() {
+        return indigo;
+    }
     let glow = |cx: f32, cy: f32, width: f32, height: f32| {
         let distance = ((x - cx) / width).powi(2) + ((y - cy) / height).powi(2);
         (1.0 - distance).max(0.0).powi(2)
@@ -219,6 +400,30 @@ pub fn visuals(dark: bool) -> egui::Visuals {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn workspace_reuses_mesh_until_bounds_or_theme_change() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(pos2(0., 0.), vec2(640., 800.));
+        let mesh = cached_workspace(&ctx, rect, true, 0);
+        assert!(Arc::ptr_eq(&mesh, &cached_workspace(&ctx, rect, true, 0)));
+        assert!(!Arc::ptr_eq(&mesh, &cached_workspace(&ctx, rect, true, 1)));
+        let light = cached_workspace(&ctx, rect, false, 0);
+        assert!(!Arc::ptr_eq(&mesh, &light));
+        assert!(!Arc::ptr_eq(
+            &light,
+            &cached_workspace(&ctx, rect.shrink(2.), false, 0)
+        ));
+    }
+
+    #[test]
+    fn focus_indicator_has_contrast_in_both_themes() {
+        for dark in [true, false] {
+            let p = Palette::new(dark);
+            for background in [p.control, p.selected_card, p.hover] {
+                assert!(contrast(visuals(dark).hyperlink_color, background) >= 3.);
+            }
+        }
+    }
     fn contrast(a: Color32, b: Color32) -> f64 {
         let luminance = |c: Color32| {
             let linear = |v: u8| {
@@ -236,30 +441,53 @@ mod tests {
     }
 
     #[test]
+    fn sky_fades_from_exact_workspace_edge_to_transparent() {
+        let lane = Rect::from_min_size(pos2(0., 500.), vec2(640., 108.));
+        for dark in [true, false] {
+            for index in 0..PRESETS.len() as u8 {
+                let sky = sky_mesh(lane, dark, index);
+                assert!(sky.is_valid());
+                for (i, column) in sky.vertices.as_chunks::<5>().0.iter().enumerate() {
+                    assert_eq!(
+                        column[0].color,
+                        workspace_colour(dark, index, i as f32 / STEPS as f32, 1.)
+                    );
+                    assert_eq!(column[4].color, Color32::TRANSPARENT);
+                    assert!(column.windows(2).all(|v| v[0].color.a() > v[1].color.a()));
+                }
+            }
+        }
+        assert_eq!(choice(255).0, choice(0).0);
+    }
+    #[test]
     fn workspace_background_stays_readable_and_inside_the_panel() {
         for dark in [true, false] {
             let palette = Palette::new(dark);
             assert_ne!(
-                workspace_colour(dark, 0.9, 0.1),
-                workspace_colour(dark, 0.1, 0.9)
+                workspace_colour(dark, 0, 0.9, 0.1),
+                workspace_colour(dark, 0, 0.1, 0.9)
             );
-            for size in [vec2(480.0, 240.0), vec2(1100.0, 910.0), vec2(20.0, 20.0)] {
-                let rect = Rect::from_min_size(pos2(6.0, 36.0), size);
-                let mesh = workspace_mesh(rect, dark);
-                assert_eq!(mesh.calc_bounds(), rect);
-                assert!(mesh.is_valid());
-                for vertex in mesh
-                    .vertices
-                    .iter()
-                    .filter(|vertex| vertex.color.is_opaque())
-                {
-                    for foreground in [palette.text, palette.muted, palette.warning, palette.error]
+            for index in 0..PRESETS.len() as u8 {
+                for size in [vec2(480.0, 240.0), vec2(1100.0, 910.0), vec2(20.0, 20.0)] {
+                    let rect = Rect::from_min_size(pos2(6.0, 36.0), size);
+                    let mesh = workspace_mesh(rect, dark, index);
+                    assert_eq!(mesh.vertices.len() == 4, choice(index).solid());
+                    assert_eq!(mesh.calc_bounds(), rect);
+                    assert!(mesh.is_valid());
+                    for vertex in mesh
+                        .vertices
+                        .iter()
+                        .filter(|vertex| vertex.color.is_opaque())
                     {
-                        assert!(
-                            contrast(foreground, vertex.color) >= 4.5,
-                            "Insufficient workspace contrast: {foreground:?} on {:?}",
-                            vertex.color
-                        );
+                        for foreground in
+                            [palette.text, palette.muted, palette.warning, palette.error]
+                        {
+                            assert!(
+                                contrast(foreground, vertex.color) >= 4.5,
+                                "Insufficient workspace contrast: {foreground:?} on {:?}",
+                                vertex.color
+                            );
+                        }
                     }
                 }
             }

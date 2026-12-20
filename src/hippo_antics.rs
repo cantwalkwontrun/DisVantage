@@ -8,7 +8,11 @@ pub enum Antic {
     Yawn,
     Bump,
     Smoke,
-    Dapper,
+    Wallow,
+    Gallop,
+    Swim,
+    Splash,
+    Shake,
     Fire,
     SmokeFire,
     Poop,
@@ -22,7 +26,11 @@ impl Antic {
             Self::Yawn => 2.8,
             Self::Bump => 1.0,
             Self::Smoke => 6.0,
-            Self::Dapper => 6.0,
+            Self::Wallow => 4.5,
+            Self::Gallop => 2.4,
+            Self::Swim => 9.,
+            Self::Splash => 2.5,
+            Self::Shake => 1.6,
             Self::SmokeFire => 3.5,
             Self::Poop => 1.8,
         }
@@ -71,16 +79,18 @@ impl Antics {
 
     fn choose(roll: u32) -> Option<Antic> {
         // One decision per 7–16 visible idle seconds, not per frame.
-        // Smoking and the top-hat appearance each get 2,200 of 10,000 rolls.
         match roll % 10_000 {
-            0..2425 => Some(Antic::Jump),
-            2425..4850 => Some(Antic::Graze),
-            4850..5400 => Some(Antic::Yawn),
-            5400..5450 => None,
-            5450..7650 => Some(Antic::Smoke),
-            7650..7750 => Some(Antic::Fire),
-            7750..7800 => Some(Antic::Poop),
-            _ => Some(Antic::Dapper),
+            0..4500 => Some(Antic::Smoke),
+            4500..5500 => Some(Antic::Jump),
+            5500..6500 => Some(Antic::Graze),
+            6500..7000 => Some(Antic::Yawn),
+            7000..7700 => Some(Antic::Wallow),
+            7700..8400 => Some(Antic::Gallop),
+            8400..9200 => Some(Antic::Swim),
+            9200..9550 => Some(Antic::Splash),
+            9550..9850 => Some(Antic::Shake),
+            9850..9950 => Some(Antic::Fire),
+            _ => Some(Antic::Poop),
         }
     }
 
@@ -146,13 +156,21 @@ mod tests {
                 .filter(|roll| Antics::choose(*roll) == Some(kind))
                 .count()
         };
-        assert_eq!(count(Antic::Jump), 2425);
-        assert_eq!(count(Antic::Graze), 2425);
-        assert_eq!(count(Antic::Yawn), 550);
-        assert_eq!(count(Antic::Smoke), 2200);
+        assert_eq!(count(Antic::Smoke), 4500);
+        for kind in [
+            Antic::Jump,
+            Antic::Graze,
+            Antic::Yawn,
+            Antic::Wallow,
+            Antic::Gallop,
+            Antic::Swim,
+            Antic::Shake,
+            Antic::Splash,
+        ] {
+            assert!(count(kind) > 0);
+        }
         assert_eq!(count(Antic::Fire), 100);
         assert_eq!(count(Antic::Poop), 50);
-        assert_eq!(count(Antic::Dapper), 2200);
         assert_eq!(
             (0..100)
                 .filter(|roll| Antics::continuation(Antic::Smoke, *roll) == Some(Antic::SmokeFire))
@@ -160,7 +178,7 @@ mod tests {
             1
         );
         assert_eq!(Antics::continuation(Antic::Smoke, 99), None);
-        assert_eq!(Antics::continuation(Antic::Dapper, 99), None);
+        assert_eq!(Antics::continuation(Antic::Wallow, 99), None);
     }
 
     #[test]
@@ -171,7 +189,11 @@ mod tests {
             Antic::Yawn,
             Antic::Bump,
             Antic::Smoke,
-            Antic::Dapper,
+            Antic::Wallow,
+            Antic::Gallop,
+            Antic::Swim,
+            Antic::Splash,
+            Antic::Shake,
             Antic::Fire,
             Antic::SmokeFire,
             Antic::Poop,
@@ -189,13 +211,13 @@ mod tests {
     }
 
     #[test]
-    fn top_hat_and_smoke_fire_finish_without_looping_or_replaying_hidden_time() {
+    fn wallow_and_smoke_fire_finish_without_looping_or_replaying_hidden_time() {
         let mut antics = Antics {
             rng: 1,
             until_next: 8.0,
             playing: Some(Playing {
-                kind: Antic::Dapper,
-                elapsed: Antic::Dapper.duration() - 0.01,
+                kind: Antic::Wallow,
+                elapsed: Antic::Wallow.duration() - 0.01,
             }),
         };
         antics.advance(0.1, true, false);

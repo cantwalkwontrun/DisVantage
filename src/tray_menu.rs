@@ -33,8 +33,26 @@ pub struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-pub fn update(state: State) {
-    *STATE.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(state);
+impl State {
+    fn sync_settings(&mut self, settings: &Settings) {
+        // Animation redraws can publish twice per frame. Keep owned copies of
+        // just the fields used by the menu, and reuse unchanged profile trees.
+        let cached = &mut self.settings;
+        if cached.profiles != settings.profiles {
+            cached.profiles.clone_from(&settings.profiles);
+        }
+        if cached.selected != settings.selected {
+            cached.selected.clone_from(&settings.selected);
+        }
+        cached.preferences.clone_from(&settings.preferences);
+    }
+}
+
+pub fn update(settings: &Settings, update_live: impl FnOnce(&mut State)) {
+    let mut slot = STATE.lock().unwrap_or_else(|poison| poison.into_inner());
+    let state = slot.get_or_insert_with(State::default);
+    state.sync_settings(settings);
+    update_live(state);
 }
 
 struct Item {
@@ -46,6 +64,32 @@ struct Item {
 }
 
 impl Item {
+    // Segoe MDL2 Assets, supplied by Windows. Use the command, never its
+    // display text, so user-defined names cannot change the icon.
+    fn glyph(&self) -> Option<u16> {
+        Some(match &self.event {
+            None if self.label.is_empty() => return None,
+            None => 0xe8fd,                              // Library
+            Some(TrayEvent::Show) => 0xe7f4,             // PC
+            Some(TrayEvent::SelectProfile(_)) => 0xe7f8, // Devices
+            Some(TrayEvent::Apply) => 0xe73e,
+            Some(TrayEvent::SaveProfile) => 0xe74e,
+            Some(TrayEvent::Refresh) => 0xe72c,
+            Some(TrayEvent::TurnOffDisplays) => 0xe7e8,
+            Some(TrayEvent::Settings) => 0xe713,
+            Some(TrayEvent::Diagnostics) => 0xe9d9,
+            Some(TrayEvent::Toggle(pref)) => match pref {
+                Preference::StartWithWindows => 0xe8a7,
+                Preference::Dark => 0xe708,
+                Preference::AlwaysOnTop => 0xe718,
+                Preference::ConfirmDisabling => 0xe7ba,
+                Preference::ApplyOnStart => 0xe768,
+            },
+            Some(TrayEvent::Exit) => 0xe8bb,
+            Some(TrayEvent::Failure(_)) => return None,
+        })
+    }
+
     fn action(label: impl Into<String>, event: TrayEvent, enabled: bool) -> Self {
         Self {
             label: label.into(),
@@ -175,6 +219,7 @@ struct Palette {
     text: COLORREF,
     muted: COLORREF,
     highlight: COLORREF,
+    accent: COLORREF,
     line: COLORREF,
 }
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
@@ -189,12 +234,19 @@ impl Palette {
             text: colour(p.text),
             muted: colour(p.muted),
             highlight: colour(p.selected_card),
+            accent: if dark {
+                rgb(145, 185, 255)
+            } else {
+                colour(p.accent)
+            },
             line: colour(p.border),
         }
     }
 }
 
 struct Row {
+    glyph: Option<u16>,
+    icons: HFONT,
     label: Vec<u16>,
     checked: bool,
     separator: bool,
@@ -215,6 +267,7 @@ struct Menu {
     #[allow(clippy::vec_box)]
     rows: Vec<Box<Row>>,
     events: Vec<Option<TrayEvent>>,
+    icons: HFONT,
     font: HFONT,
     background: HBRUSH,
     palette: Palette,
@@ -229,6 +282,9 @@ impl Drop for Menu {
             }
             if !self.font.is_null() {
                 DeleteObject(self.font);
+            }
+            if !self.icons.is_null() {
+                DeleteObject(self.icons);
             }
             if !self.background.is_null() {
                 DeleteObject(self.background);
@@ -258,7 +314,20 @@ impl Menu {
             }
             CreateFontIndirectW(&metrics.lfMenuFont)
         };
+        let mut icon_font = LOGFONTW {
+            lfQuality: ANTIALIASED_QUALITY,
+            lfHeight: -((dpi * 16 / 96) as i32),
+            ..Default::default()
+        };
+        for (unit, ch) in icon_font
+            .lfFaceName
+            .iter_mut()
+            .zip("Segoe MDL2 Assets".encode_utf16())
+        {
+            *unit = ch;
+        }
         let mut menu = Self {
+            icons: unsafe { CreateFontIndirectW(&icon_font) },
             root: ptr::null_mut(),
             rows: vec![],
             events: vec![None],
@@ -302,10 +371,13 @@ impl Menu {
                 self.create_popup()?
             };
             let id = u32::try_from(self.events.len()).map_err(|_| "Too many tray menu items.")?;
+            let glyph = item.glyph();
             self.events
                 .push(if item.enabled { item.event } else { None });
             let separator = item.label.is_empty();
             let mut row = Box::new(Row {
+                glyph,
+                icons: self.icons,
                 label: item.label.encode_utf16().chain(Some(0)).collect(),
                 checked: item.checked,
                 separator,
@@ -419,11 +491,11 @@ pub unsafe fn measure(hwnd: HWND, lp: LPARAM) -> bool {
         );
         SelectObject(dc, previous);
         ReleaseDC(hwnd, dc);
-        info.itemWidth = (size.cx + row.px(64)).max(row.px(160)) as u32;
+        info.itemWidth = (size.cx + row.px(80)).max(row.px(180)) as u32;
         info.itemHeight = if row.separator {
             row.px(9)
         } else {
-            size.cy + row.px(14)
+            (size.cy + row.px(14)).max(row.px(32))
         } as u32;
     }
     true
@@ -445,14 +517,23 @@ pub unsafe fn draw(lp: LPARAM) -> bool {
         if saved == 0 {
             return false;
         }
-        let brush = CreateSolidBrush(if highlighted {
-            row.palette.highlight
-        } else {
-            row.palette.background
-        });
-        if !brush.is_null() {
-            FillRect(info.hDC, &info.rcItem, brush);
-            DeleteObject(brush);
+        let brush = GetStockObject(DC_BRUSH);
+        SelectObject(info.hDC, brush);
+        SelectObject(info.hDC, GetStockObject(NULL_PEN));
+        SetDCBrushColor(info.hDC, row.palette.background);
+        FillRect(info.hDC, &info.rcItem, brush);
+        if highlighted {
+            let r = info.rcItem;
+            SetDCBrushColor(info.hDC, row.palette.highlight);
+            RoundRect(
+                info.hDC,
+                r.left + row.px(4),
+                r.top + row.px(1),
+                r.right - row.px(4),
+                r.bottom - row.px(1),
+                row.px(10),
+                row.px(10),
+            );
         }
         if row.separator {
             let line = CreateSolidBrush(row.palette.line);
@@ -477,8 +558,8 @@ pub unsafe fn draw(lp: LPARAM) -> bool {
                 },
             );
             let mut text = info.rcItem;
-            text.left += row.px(32);
-            text.right -= row.px(24);
+            text.left += row.px(40);
+            text.right -= row.px(36);
             DrawTextW(
                 info.hDC,
                 row.label.as_ptr(),
@@ -486,29 +567,35 @@ pub unsafe fn draw(lp: LPARAM) -> bool {
                 &mut text,
                 DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
             );
-            if row.checked {
-                let check: Vec<_> = "✓".encode_utf16().collect();
+            let icons = !row.icons.is_null() && !SelectObject(info.hDC, row.icons).is_null();
+            let draw_symbol = |symbol: u16, left: i32, colour| {
                 let mut rect = info.rcItem;
-                rect.left += row.px(9);
-                rect.right = rect.left + row.px(20);
+                rect.left = left;
+                rect.right = left + row.px(22);
+                SetTextColor(info.hDC, if disabled { row.palette.muted } else { colour });
                 DrawTextW(
                     info.hDC,
-                    check.as_ptr(),
-                    check.len() as i32,
+                    &symbol,
+                    1,
                     &mut rect,
-                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX,
                 );
+            };
+            if let Some(glyph) = row.glyph.filter(|_| icons) {
+                draw_symbol(glyph, info.rcItem.left + row.px(10), row.palette.accent);
             }
-            if row.submenu {
-                let arrow: Vec<_> = "›".encode_utf16().collect();
-                let mut rect = info.rcItem;
-                rect.left = rect.right - row.px(19);
-                DrawTextW(
-                    info.hDC,
-                    arrow.as_ptr(),
-                    arrow.len() as i32,
-                    &mut rect,
-                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            let trailing = info.rcItem.right - row.px(32);
+            if row.checked {
+                draw_symbol(
+                    if icons { 0xe73e } else { '✓' as u16 },
+                    trailing,
+                    row.palette.accent,
+                );
+            } else if row.submenu {
+                draw_symbol(
+                    if icons { 0xe76c } else { '›' as u16 },
+                    trailing,
+                    row.palette.text,
                 );
             }
         }
@@ -522,6 +609,79 @@ pub unsafe fn draw(lp: LPARAM) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_command_icons_exist_even_for_disabled_actions() {
+        let mut state = State::default();
+        state.settings.profiles.push(Profile {
+            name: "Desk".into(),
+            targets: Default::default(),
+            primary: None,
+        });
+        let menu = Menu::new(ptr::null_mut(), &state).unwrap();
+        let glyphs: Vec<_> = menu
+            .rows
+            .iter()
+            .filter(|row| !row.separator)
+            .map(|row| row.glyph.expect("command icon"))
+            .collect();
+        let mut indices = vec![0; glyphs.len()];
+        // SAFETY: the menu owns the font for the entire DC lifetime, and
+        // the input and output buffers contain the same number of entries.
+        unsafe {
+            let dc = CreateCompatibleDC(ptr::null_mut());
+            assert!(!dc.is_null());
+            let old = SelectObject(dc, menu.icons);
+            let count = GetGlyphIndicesW(
+                dc,
+                glyphs.as_ptr(),
+                glyphs.len() as i32,
+                indices.as_mut_ptr(),
+                GGI_MARK_NONEXISTING_GLYPHS,
+            );
+            SelectObject(dc, old);
+            DeleteDC(dc);
+            assert_eq!(count as usize, glyphs.len());
+        }
+        for (glyph, index) in glyphs.into_iter().zip(indices) {
+            assert_ne!(index, u16::MAX, "missing glyph U+{glyph:04X}");
+        }
+    }
+
+    #[test]
+    fn tray_reuses_profile_targets_and_refreshes_same_named_edits() {
+        let mut settings = Settings::default();
+        settings.profiles.push(Profile {
+            name: settings.selected.clone(),
+            targets: BTreeSet::from(["LEFT".into(), "RIGHT".into()]),
+            primary: None,
+        });
+        settings.aliases.insert("LEFT".into(), "Desk".into());
+        let mut state = State::default();
+        state.sync_settings(&settings);
+        let target = state.settings.profiles[0].targets.first().unwrap().as_ptr();
+        settings.preferences.dark = false;
+        settings.selected = "Other".into();
+        state.sync_settings(&settings);
+        assert_eq!(
+            target,
+            state.settings.profiles[0].targets.first().unwrap().as_ptr()
+        );
+        assert!(!state.settings.preferences.dark);
+        assert_eq!(state.settings.selected, "Other");
+        assert!(state.settings.aliases.is_empty());
+
+        settings.profiles[0].primary = Some("RIGHT".into());
+        state.sync_settings(&settings);
+        assert_eq!(state.settings.profiles, settings.profiles);
+        settings.profiles[0].targets.remove("LEFT");
+        state.sync_settings(&settings);
+        assert_eq!(state.settings.profiles, settings.profiles);
+        settings.profiles.clear();
+        state.sync_settings(&settings);
+        assert!(state.settings.profiles.is_empty());
+    }
+
     #[test]
     fn native_menu_retains_accessible_text_and_draws_both_themes() {
         for dark in [true, false] {

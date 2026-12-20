@@ -12,7 +12,7 @@ supplies its standard libraries and your graphics driver.
 
 ## Download
 
-[**Download the latest Windows x64 release**](https://github.com/cantwalkwontrun/monitor-switcher-rust/releases/latest)
+[**Download the latest Windows x64 release**](https://github.com/cantwalkwontrun/SwiMon/releases/latest)
 
 Under **Assets**, choose **SwiMon.exe** (**MonitorSwitcher.exe** on older
 releases). [Check the download against its SHA-256 checksum](SECURITY.md#checking-a-download).
@@ -49,6 +49,11 @@ Choose **Keep current main if possible** to avoid specifying a main display.
 Existing profiles use this option until changed. If the current main display is
 disabled, the configured fallback or Windows chooses its replacement.
 
+Hover over **Apply profile** to preview which displays will change. If a
+required display is disconnected, reconnect it before applying. **Retry detection**
+checks for displays without saving or applying anything. Review your choices
+and confirm again after detection succeeds.
+
 Rename monitors in Settings,
 and drag the six-dot grip or use the up/down buttons to reorder cards. Use the miniature diagram
 to enable or disable displays; arrange them in Windows Display Settings.
@@ -66,7 +71,14 @@ available in expanded monitor information for diagnosis.
 Closing the window normally hides it in the notification area; its menu can
 reopen the app or exit. Exit waits for an active display transaction to finish.
 Use **Turn off displays** to put the displays to sleep after a two-second
-countdown; mouse or keyboard input wakes them without changing the monitor set.
+countdown. Click **Cancel** or press **Esc** in SwiMon during the countdown to
+stop it. After sleep, mouse or keyboard input wakes the displays without
+changing the monitor set.
+
+In **Settings → Window → Background**, preview 24 gradients or 8 solid colours.
+Choose **Save settings** to keep the look. Each option adapts to light and dark
+appearance and blends into the riverbank. **Riverlight** is the original gradient.
+
 A small pixel hippo stays in the footer on every tab, including when no status
 message is shown. Its riverbank follows sunrise and sunset independently of the
 app theme. By default a representative city in the current Windows time zone
@@ -77,13 +89,15 @@ then save. The solar estimate uses UTC
 and the [NOAA solar equations](https://gml.noaa.gov/grad/solcalc/solareqns.PDF)
 offline. Only manually entered coordinates are saved locally. **Preview day / night** briefly
 shows the opposite scene. Falling pixels reveal the new scene and occasional
-breezes move the reeds. With Windows animation effects off, scenes switch
-instantly and reeds stay still. The hippo reacts to tab changes, dialogues, ongoing operations,
+breezes move the reeds and river reflections. With Windows animation effects
+off, scenes switch instantly and the hippo stays in place but still changes
+expression. The hippo reacts to tab changes, dialogues, ongoing operations,
 successful saves and errors, and looks surprised during the display-off
 countdown. Animation pauses in the tray and after display sleep until keyboard
 or mouse input reaches the window. While idle, it often jumps or grazes, sometimes
-bumps into a side and rarely catches cartoon fire. Smoking and appearing in a
-top hat each have a 22% chance per idle-event roll.
+bumps into a side and rarely catches cartoon fire. Smoking has a 45% chance
+per idle-event roll. The hippo can also wallow, gallop, swim, splash and
+shake off water. Smaller hippos occasionally surface in the river.
 Toilet humour and the smoking-to-fire sequence are rarer. All antics are enabled with no off
 switch. They are visual only, use visible idle time, and yield to app reactions.
 The tray menu also provides **Turn off all displays** for the same sleep action.
