@@ -114,13 +114,13 @@ fn swimmer(
     night: bool,
     beat: f32,
 ) {
-    let size = if distant { SCALE } else { SCALE * 1.5 };
+    let size = SCALE;
     let wake = if night {
         Color32::from_rgb(121, 157, 182)
     } else {
         Color32::from_rgb(190, 238, 226)
     };
-    // A dedicated smaller sprite keeps the distant features on the pixel grid.
+    // All swimmers share the river’s pixel grid. Keep the main hippo’s face distinct.
     let rows: &[&str] = match view {
         View::Side(_) => &[
             ".....oo.........",
@@ -286,8 +286,8 @@ pub(super) fn swim(
     let depth = smooth(shore_time / 2.);
     let centre = origin + Vec2::new(38., 50. - 21. * depth);
     if depth < 1. {
-        let scale = 2. - depth * 0.75;
-        let sink = 27. * smooth((shore_time - 1.15) / 0.85);
+        let scale = SCALE * (1. - 0.5 * depth);
+        let sink = 22. * smooth((shore_time - 1.15) / 0.85);
         let feet = centre + Vec2::new(0., sink);
         let mut clip = p.clip_rect();
         clip.max.y = clip.max.y.min(centre.y);
@@ -502,6 +502,38 @@ mod tests {
             assert!((at(x, 2.) - edge).abs() < 0.01);
             assert!((at(x, 2.) - at(2. - x, 2.)).abs() < 0.0001);
             assert_eq!(at(edge, 2.), edge);
+        }
+    }
+
+    #[test]
+    fn main_swimmer_matches_the_background_profile_in_both_directions() {
+        let ctx = egui::Context::default();
+        for right in [true, false] {
+            let profile = |distant| {
+                let output = ctx.run_ui(Default::default(), |ui| {
+                    swimmer(
+                        ui.painter(),
+                        Pos2::new(100., 60.),
+                        distant,
+                        View::Side(right),
+                        1.,
+                        false,
+                        0.,
+                    );
+                });
+                let bounds = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(r) if r.fill == HIPPO_OUTLINE => Some(r.rect),
+                        _ => None,
+                    })
+                    .fold(Rect::NOTHING, Rect::union);
+                output.drop_without_applying_deltas();
+                bounds.size()
+            };
+            assert_eq!(profile(false), Vec2::new(32., 18.));
+            assert_eq!(profile(false), profile(true));
         }
     }
 
