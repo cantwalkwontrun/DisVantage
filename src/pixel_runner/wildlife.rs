@@ -274,6 +274,13 @@ pub(super) fn background(p: &egui::Painter, lane: Rect, time: f32, night: bool) 
     );
 }
 
+pub(super) fn swim_depth(a: Playing) -> f32 {
+    if a.kind != Antic::Swim {
+        return 0.;
+    }
+    smooth(a.elapsed.min(a.kind.duration() - a.elapsed) / 2.)
+}
+
 pub(super) fn swim(
     p: &egui::Painter,
     origin: Pos2,
@@ -283,7 +290,7 @@ pub(super) fn swim(
     night: bool,
 ) {
     let shore_time = a.elapsed.min(a.kind.duration() - a.elapsed);
-    let depth = smooth(shore_time / 2.);
+    let depth = swim_depth(a);
     let centre = origin + Vec2::new(38., 50. - 21. * depth);
     if depth < 1. {
         let scale = SCALE * (1. - 0.5 * depth);

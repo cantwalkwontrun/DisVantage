@@ -5,6 +5,8 @@ folder and open it. No installer, .NET runtime or third-party display tool is re
 
 ## What's new
 
+- The reeds now part as the hippo brushes past and spring back as he swims behind them.
+
 - Riverbank colours and reflections follow the sun by day and the moon by night. The moon waxes and wanes with the lunar cycle. The hippo’s ground shadow disappears at night.
 - Drifting clouds gather for occasional showers. Rain puts out the hippo’s flames.
 - The hippos have livelier steps, splashes and expressions, and an occasional headwind can blow an ember from the hippo’s cigarette onto its back. The hippo gallops back and forth with a slower, longer stride, then rolls to put out the flames. Ripples spread from swimmers and the reeds sway with each gust.
@@ -15,6 +17,10 @@ folder and open it. No installer, .NET runtime or third-party display tool is re
 - If the new app fails to confirm startup within 30 seconds, the backup attempts to restore the previous version.
 
 ## Upgrading
+
+**Already using v1.3.2?** This revised build adds the reed animation.
+The updater only offers newer version numbers, so follow the manual steps
+below to replace the earlier v1.3.2 build. Download the new checksum file too.
 
 In v1.3.1, choose **Check for updates** in Settings or the tray menu.
 The new recovery process applies to updates started from v1.3.2 onwards.

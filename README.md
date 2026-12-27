@@ -106,6 +106,8 @@ bumps into a side and rarely catches cartoon fire. Smoking has a 45% chance
 per idle-event roll. The hippo can also wallow, gallop, swim, splash and
 shake off water. Smaller hippos swim across the river, pause to look towards
 you, then swim away or submerge. Ripples travel across the water during gusts.
+The reeds part as the hippo brushes past, then spring back as he swims
+behind them.
 Toilet humour is rare. While the hippo is smoking, an occasional dry headwind
 can blow an ember onto its back. The hippo gallops back and forth, then rolls
 to put out the flames. All antics are enabled with no off

@@ -415,11 +415,34 @@ impl Scene {
         atlas
     }
 
+    fn reed_centres(self) -> [f32; 2] {
+        let w = self.width as f32;
+        [
+            (w * 0.05).round().clamp(12., 19.),
+            w - (w * 0.065).round().clamp(16., 25.),
+        ]
+    }
+
+    #[cfg(test)]
     fn mesh(self, texture: TextureId, lane: Rect, bends: [f32; 2]) -> Mesh {
         self.frame(texture, lane, bends, None)
     }
 
+    #[cfg(test)]
     fn frame(self, texture: TextureId, lane: Rect, bends: [f32; 2], fall: Option<f32>) -> Mesh {
+        let [mut land, reeds] = self.layers(texture, lane, bends, [0.; 2], fall);
+        land.append(reeds);
+        land
+    }
+
+    fn layers(
+        self,
+        texture: TextureId,
+        lane: Rect,
+        bends: [f32; 2],
+        contact: [f32; 2],
+        fall: Option<f32>,
+    ) -> [Mesh; 2] {
         let w = self.width as f32;
         let [aw, ah] = self.atlas_size();
         let rect = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(x, y), vec2(w, h));
@@ -429,9 +452,11 @@ impl Scene {
             rect(0., 0., aw as f32, ah as f32),
             Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
         );
-        let mut mesh = Mesh::with_texture(texture);
+        let mut layers = [Mesh::with_texture(texture), Mesh::with_texture(texture)];
         let mut emit = |source: Rect, destination: Rect| {
-            mesh.add_rect_with_uv(
+            // The two stands occupy the strip below the landscape in the atlas.
+            let layer = usize::from(source.top() >= HEIGHT as f32);
+            layers[layer].add_rect_with_uv(
                 screen.transform_rect(destination),
                 uv.transform_rect(source),
                 Color32::WHITE,
@@ -474,25 +499,62 @@ impl Scene {
                 }
             }
         }
-        let left = (w * 0.05).round().clamp(12., 19.) - 12.;
-        let right = w - (w * 0.065).round().clamp(16., 25.) - 19.;
-        for (mask, sx, x, base, bend) in [
-            (BULRUSH, 0, left, 32, bends[0]),
-            (PLUME, BULRUSH[0].len(), right, 31, bends[1]),
-        ] {
-            if sx != 0 && self.width < 96 {
+        let [left, right] = self.reed_centres();
+        for (i, (mask, sx, x, base, centre)) in [
+            (BULRUSH, 0, left - 12., 32, 12),
+            (PLUME, BULRUSH[0].len(), right - 19., 31, 19),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if i == 1 && self.width < 96 {
                 continue;
             }
-            let width = mask[0].len() as f32;
             let top = base + 1 - mask.len();
-            reed_bands(mask.len(), bend, |row, rows, dx| {
-                quad(
-                    rect(sx as f32, (HEIGHT + row) as f32, width, rows as f32),
-                    rect(x + dx as f32, (top + row) as f32, width, rows as f32),
+            let mut strip = |start: usize, end: usize, push: f32| {
+                let width = (end - start) as f32;
+                reed_bands(mask.len(), bends[i] + push, |row, rows, dx| {
+                    quad(
+                        rect(
+                            (sx + start) as f32,
+                            (HEIGHT + row) as f32,
+                            width,
+                            rows as f32,
+                        ),
+                        rect(
+                            x + start as f32 + dx as f32,
+                            (top + row) as f32,
+                            width,
+                            rows as f32,
+                        ),
+                    );
+                });
+            };
+            let width = mask[0].len();
+            let spread = contact[i];
+            if spread.abs() < 0.5 {
+                strip(0, width, 0.);
+            } else {
+                // Separate at the gaps between seed heads. Roots stay planted.
+                // The outer stalk has less room near the window edge.
+                strip(0, centre - 3, if i == 0 { -0.4 * spread } else { -spread });
+                strip(
+                    centre - 3,
+                    centre + 4,
+                    if i == 0 {
+                        -0.55 * spread
+                    } else {
+                        0.55 * spread
+                    },
                 );
-            });
+                strip(
+                    centre + 4,
+                    width,
+                    if i == 1 { 0.55 * spread } else { spread },
+                );
+            }
         }
-        mesh
+        layers
     }
 }
 
@@ -623,8 +685,43 @@ impl Breeze {
     }
 }
 
+// Independent of wind, so brushing the reeds cannot stir the whole river
+// or trigger an ember. The damped return gives a small recoil on release.
+#[derive(Default)]
+struct ReedContact {
+    spread: [f32; 2],
+    velocity: [f32; 2],
+}
+
+impl ReedContact {
+    fn advance(&mut self, scene: Scene, centre: f32, depth: f32, dt: f32) -> [f32; 2] {
+        for (i, x) in scene.reed_centres().into_iter().enumerate() {
+            let overlap = ((28. - (centre - x).abs() - depth * 6.) / 18.).clamp(0., 1.);
+            let target = 10. * overlap * (1. - (depth * 1.6 - 0.35).clamp(0., 1.));
+            let spread = &mut self.spread[i];
+            let speed = &mut self.velocity[i];
+            if target == *spread && *speed == 0. {
+                continue;
+            }
+            let mut remaining = dt.min(0.2);
+            while remaining > 0. {
+                let step = remaining.min(1. / 60.);
+                *speed += ((target - *spread) * 165. - 15. * *speed) * step;
+                *spread += *speed * step;
+                remaining -= step;
+            }
+            if (*spread - target).abs() < 0.04 && speed.abs() < 0.3 {
+                *spread = target;
+                *speed = 0.;
+            }
+        }
+        self.spread
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Riverbank {
+    contact: ReedContact,
     cached: Option<CachedBank>,
     outgoing: Option<(CachedBank, f32)>,
     breeze: Breeze,
@@ -633,7 +730,8 @@ pub(super) struct Riverbank {
 struct CachedBank {
     scene: Scene,
     texture: TextureHandle,
-    still: (Rect, Arc<Mesh>),
+    still: (Rect, [Arc<Mesh>; 2]),
+    still_contact: [f32; 2],
 }
 
 impl CachedBank {
@@ -642,24 +740,38 @@ impl CachedBank {
             painter
                 .ctx()
                 .load_texture("hippo-riverbank", scene.pixels(), TextureOptions::NEAREST);
-        let still = (lane, Arc::new(scene.mesh(texture.id(), lane, [0.; 2])));
+        let still = (
+            lane,
+            scene
+                .layers(texture.id(), lane, [0.; 2], [0.; 2], None)
+                .map(Arc::new),
+        );
         Self {
             scene,
             texture,
             still,
+            still_contact: [0.; 2],
         }
     }
-    fn pose(&mut self, lane: Rect, bends: [f32; 2]) -> Arc<Mesh> {
-        if bends.iter().any(|bend| bend.abs() >= 0.5) {
-            return Arc::new(self.scene.mesh(self.texture.id(), lane, bends));
+    fn pose(&mut self, lane: Rect, bends: [f32; 2], contact: [f32; 2]) -> [Arc<Mesh>; 2] {
+        if bends.iter().any(|v| v.abs() >= 0.5) {
+            return self
+                .scene
+                .layers(self.texture.id(), lane, bends, contact, None)
+                .map(Arc::new);
         }
-        if self.still.0 != lane {
+        // A hippo resting beside a clump should not rebuild a mesh each frame.
+        let contact = contact.map(f32::round);
+        if self.still.0 != lane || self.still_contact != contact {
+            self.still_contact = contact;
             self.still = (
                 lane,
-                Arc::new(self.scene.mesh(self.texture.id(), lane, [0.; 2])),
+                self.scene
+                    .layers(self.texture.id(), lane, [0.; 2], contact, None)
+                    .map(Arc::new),
             );
         }
-        Arc::clone(&self.still.1)
+        self.still.1.clone()
     }
 }
 
@@ -676,14 +788,23 @@ impl Riverbank {
     pub(super) fn settle(&mut self) {
         self.breeze.settle();
         self.outgoing = None;
+        self.contact = ReedContact::default();
     }
-    pub(super) fn paint(&mut self, painter: &Painter, lane: Rect, sky: Sky, dt: f32, motion: bool) {
+    pub(super) fn paint(
+        &mut self,
+        painter: &Painter,
+        lane: Rect,
+        sky: Sky,
+        dt: f32,
+        motion: bool,
+        hippo: (f32, f32),
+    ) -> Option<Arc<Mesh>> {
         if !lane.is_finite() || !lane.is_positive() {
-            return;
+            return None;
         }
         let limit = painter.ctx().input(|i| i.max_texture_side);
         if limit < HEIGHT + BULRUSH.len() {
-            return;
+            return None;
         }
         let width = ((lane.width() / PIXEL).round() as usize).clamp(1, limit);
         let scene = Scene::new(width, sky);
@@ -701,17 +822,30 @@ impl Riverbank {
             *seconds += dt;
             if motion && *seconds < FALL_SECONDS {
                 self.breeze.settle();
-                painter.add(egui::Shape::mesh(old.pose(lane, [0.; 2])));
-                let incoming = scene.frame(bank.texture.id(), lane, [0.; 2], Some(*seconds));
-                if !incoming.indices.is_empty() {
-                    painter.add(egui::Shape::mesh(incoming));
+                self.contact = ReedContact::default();
+                for mesh in old.pose(lane, [0.; 2], [0.; 2]) {
+                    painter.add(egui::Shape::mesh(mesh));
                 }
-                return;
+                for mesh in scene.layers(bank.texture.id(), lane, [0.; 2], [0.; 2], Some(*seconds))
+                {
+                    if !mesh.indices.is_empty() {
+                        painter.add(egui::Shape::mesh(mesh));
+                    }
+                }
+                return None;
             }
             self.outgoing = None;
         }
         let bends = self.breeze.advance(dt, motion);
-        painter.add(egui::Shape::mesh(bank.pose(lane, bends)));
+        let contact = if motion {
+            self.contact.advance(scene, hippo.0, hippo.1, dt)
+        } else {
+            self.contact = ReedContact::default();
+            [0.; 2]
+        };
+        let [land, reeds] = bank.pose(lane, bends, contact);
+        painter.add(egui::Shape::mesh(land));
+        Some(reeds)
     }
 }
 
@@ -875,6 +1009,7 @@ mod tests {
                     },
                     0.1,
                     motion,
+                    (100., 0.),
                 );
             });
             let uploaded = out
@@ -994,6 +1129,49 @@ mod tests {
     }
 
     #[test]
+    fn stalks_part_locally_then_recoil_and_settle_as_the_hippo_swims_away() {
+        let scene = Scene::sample(320, false);
+        for (i, x) in scene.reed_centres().into_iter().enumerate() {
+            let mut contact = ReedContact::default();
+            for _ in 0..10 {
+                contact.advance(scene, x, 0., 0.1);
+            }
+            assert!(contact.spread[i] > 9.);
+            assert_eq!(contact.spread[1 - i], 0.);
+            let mut recoiled = false;
+            for _ in 0..15 {
+                recoiled |= contact.advance(scene, x, 1., 0.1)[i] < 0.;
+            }
+            assert!(recoiled);
+            assert_eq!(contact.spread, [0.; 2]);
+            assert_eq!(contact.advance(scene, 160., 0., 0.1), [0.; 2]);
+        }
+    }
+
+    #[test]
+    fn hippo_contact_keeps_water_and_reed_roots_fixed() {
+        let scene = Scene::sample(320, false);
+        let lane = Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 36.));
+        let layers = |spread| scene.layers(TextureId::Managed(1), lane, [0.; 2], spread, None);
+        let [land, still] = layers([0.; 2]);
+        for contact in [[10., 0.], [0., 10.]] {
+            let [water, reeds] = layers(contact);
+            assert_eq!(land.vertices, water.vertices);
+            assert!(reeds.vertices.len() > still.vertices.len());
+            let (quads, remainder) = reeds.vertices.as_chunks::<4>();
+            assert!(remainder.is_empty());
+            for q in quads {
+                let base = if q[0].pos.x < 160. { 33. } else { 32. };
+                if q[3].pos.y == base {
+                    let (sx, x) = if base == 33. { (0., 4.) } else { (25., 280.) };
+                    let source = q[0].uv.x * 320.;
+                    assert_eq!(q[0].pos.x, x + source.round() - sx);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn spark_window_follows_visible_reeds_in_both_directions() {
         for cycle in 0..GUSTS.len() {
             for dt in [0.016, 0.1, 0.2] {
@@ -1066,6 +1244,7 @@ mod tests {
                     },
                     dt,
                     enabled,
+                    (100., 0.),
                 );
             });
             let cached = bank.cached.as_ref().unwrap();

@@ -311,8 +311,16 @@ impl Runner {
             };
         }
         let night = sky.dark;
-        self.riverbank
-            .paint(&painter, lane, sky, elapsed, motion && awake);
+        let depth = self.antics.playing.map_or(0., wildlife::swim_depth);
+        let centre = (origin.x - lane.left() + SPRITE_SIZE.x * 0.5) / SCALE;
+        let mut reeds = self.riverbank.paint(
+            &painter,
+            lane,
+            sky,
+            elapsed,
+            motion && awake,
+            (centre, depth),
+        );
         crate::theme::blend_sky(&painter, lane, ui.visuals().dark_mode, self.background);
         if motion && awake {
             let (headwind, onset) = self.riverbank.headwind(facing_right, elapsed);
@@ -321,6 +329,12 @@ impl Runner {
             self.weather
                 .paint(&painter, lane, night, self.riverbank.wind());
             wildlife::background(&painter, lane, self.river_time, night);
+        }
+        // Feet start on row 35 and pass the reed roots on the way to row 24.
+        if depth < 0.35
+            && let Some(mesh) = reeds.take()
+        {
+            painter.add(egui::Shape::mesh(mesh));
         }
         if !motion {
             if !night {
@@ -345,6 +359,9 @@ impl Runner {
                 self.antics.playing,
                 (palette, night),
             );
+        }
+        if let Some(mesh) = reeds {
+            painter.add(egui::Shape::mesh(mesh));
         }
         if awake {
             let delay = if motion {
@@ -1080,6 +1097,32 @@ mod tests {
                 );
             });
         })
+    }
+
+    #[test]
+    fn hippo_passes_behind_reeds_and_returns_in_front_on_landing() {
+        for (elapsed, behind) in [
+            (0., false),
+            (1., true),
+            (4., true),
+            (8., true),
+            (8.9, false),
+        ] {
+            let mut runner = Runner::default();
+            runner.antics.playing = Some(Playing {
+                kind: Antic::Swim,
+                elapsed,
+            });
+            let frame = draw(&mut runner, 0., false, false);
+            let body = frame
+                .shapes
+                .iter()
+                .position(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.fill==HIPPO_BODY))
+                .unwrap();
+            let reeds=frame.shapes.iter().position(|s|matches!(&s.shape,egui::Shape::Mesh(m) if !m.vertices.is_empty() && m.vertices.iter().all(|v|v.uv.y>=0.58))).unwrap();
+            assert_eq!(body < reeds, behind);
+            frame.drop_without_applying_deltas();
+        }
     }
 
     #[test]
