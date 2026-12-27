@@ -11,9 +11,39 @@ fn travel_time(t: f32, start: f32, end: f32) -> f32 {
     t - (t - start).clamp(0., end - start)
 }
 
+// Ease the last few pixels of a dash into the turn. The travel clock
+// stays linear so dropped frames cannot accumulate positional drift.
+pub(super) fn bank_position(phase: f32, playing: Option<Playing>) -> f32 {
+    let x = phase.min(2. - phase);
+    let Some(a) = playing.filter(|a| a.kind == Antic::SmokeFire) else {
+        return x;
+    };
+    let weight = smooth((a.elapsed - Antic::SPARK).min(Antic::ROLL_START - a.elapsed) / 0.25);
+    let edge = x.min(1. - x);
+    let offset = edge * (1. - edge / 0.13).max(0.).powi(2) * weight;
+    if x < 0.5 { x - offset } else { x + offset }
+}
+
 // Phase 0..1 travels right, 1..2 travels left. Pick the farther bank
 // once, then interpolate over the remaining time, independent of frame rate.
 pub(super) fn cross(mut phase: f32, a: Playing, dt: f32) -> f32 {
+    if a.kind == Antic::SmokeFire {
+        // Two lane lengths, then a short forward tumble. Integrate only
+        // the portion inside each stage, even if a frame straddles a turn.
+        let distance = |t: f32| {
+            let dash = ((t - Antic::SPARK) / (Antic::ROLL_START - Antic::SPARK)).clamp(0., 1.);
+            2. * dash
+        };
+        let mut next = (phase + (distance(a.elapsed + dt) - distance(a.elapsed))).rem_euclid(2.);
+        if a.elapsed < Antic::ROLL_START
+            && a.elapsed + dt >= Antic::ROLL_START
+            && next.fract() > 0.8
+        {
+            next = 2. - next;
+        }
+        let tumble = |t: f32| smooth((t - Antic::ROLL_START) / Antic::ROLL_TIME);
+        return (next + 0.18 * (tumble(a.elapsed + dt) - tumble(a.elapsed))).rem_euclid(2.);
+    }
     let (start, end) = match a.kind {
         Antic::Gallop => (0., a.kind.duration()),
         Antic::Swim => (2., 7.),
@@ -22,11 +52,17 @@ pub(super) fn cross(mut phase: f32, a: Playing, dt: f32) -> f32 {
     if a.elapsed == 0. && phase.fract() > 0.5 {
         phase = 2. - phase;
     }
-    let clock = |t| {
+    let clock = |t: f32| {
         if a.kind == Antic::Swim {
-            travel_time(t, LOOK_START, LOOK_END)
+            // Ease into the look-around pause and the steps out of the river.
+            if t <= LOOK_START {
+                smooth((t - start) / (LOOK_START - start)) * (LOOK_START - start)
+            } else {
+                LOOK_START - start + smooth((t - LOOK_END) / (end - LOOK_END)) * (end - LOOK_END)
+            }
         } else {
-            t
+            let u = (t / end).clamp(0., 1.);
+            end * (0.65 * u + 0.35 * smooth(u))
         }
     };
     let now = clock(a.elapsed.max(start));
@@ -40,6 +76,11 @@ pub(super) fn cross(mut phase: f32, a: Playing, dt: f32) -> f32 {
         return edge % 2.;
     }
     phase + (edge - phase) * step / remaining
+}
+
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
 }
 
 fn block(p: &egui::Painter, at: Pos2, w: f32, h: f32, c: Color32) {
@@ -73,7 +114,7 @@ fn swimmer(
     night: bool,
     beat: f32,
 ) {
-    let size = SCALE;
+    let size = if distant { SCALE } else { SCALE * 1.5 };
     let wake = if night {
         Color32::from_rgb(121, 157, 182)
     } else {
@@ -160,7 +201,19 @@ fn swimmer(
             );
         }
     }
+    // Each stroke leaves two widening ripples behind the shoulders.
+    let wake = wake.gamma_multiply(smooth(rise * 3.));
     for side in [-1., 1.] {
+        let pulse = (beat * 1.3 + if side < 0. { 0.5 } else { 0. }).fract();
+        let reach = (half + 2. + pulse * 6.) * size;
+        let len = (4. - pulse * 3.).round() * size;
+        block(
+            p,
+            at + Vec2::new(side * reach - len / 2., size),
+            len,
+            size,
+            wake.gamma_multiply(0.8 * (1. - pulse)),
+        );
         let x = side * (half + 2. + (beat * 3.).sin() * 1.5) - (half - 2.) / 2.;
         block(
             p,
@@ -191,7 +244,7 @@ pub(super) fn background(p: &egui::Painter, lane: Rect, time: f32, night: bool) 
             look(time, 9., 11., false),
         )
     } else if surface_first && (29. ..39.).contains(&time) {
-        rise *= (time - 29.).min(1.);
+        rise *= smooth(time - 29.);
         let x = lane.left() + lane.width() * 0.7;
         let t = ((time - 35.) / 4.).max(0.);
         (
@@ -200,7 +253,7 @@ pub(super) fn background(p: &egui::Painter, lane: Rect, time: f32, night: bool) 
             look(time, 28., 35., true),
         )
     } else if !surface_first && (24. ..36.).contains(&time) {
-        rise *= (36. - time).min(1.);
+        rise *= smooth(36. - time);
         let t = (time - 24.).min(7.) / 7.;
         (
             lane.left() - 32. + (lane.width() * 0.7 + 32.) * t,
@@ -229,11 +282,12 @@ pub(super) fn swim(
     palette: crate::theme::Palette,
     night: bool,
 ) {
-    let depth = (a.elapsed.min(a.kind.duration() - a.elapsed) / 2.).clamp(0., 1.);
+    let shore_time = a.elapsed.min(a.kind.duration() - a.elapsed);
+    let depth = smooth(shore_time / 2.);
     let centre = origin + Vec2::new(38., 50. - 21. * depth);
     if depth < 1. {
         let scale = 2. - depth * 0.75;
-        let sink = 12. * ((depth - 0.65) / 0.35).max(0.);
+        let sink = 27. * smooth((shore_time - 1.15) / 0.85);
         let feet = centre + Vec2::new(0., sink);
         let mut clip = p.clip_rect();
         clip.max.y = clip.max.y.min(centre.y);
@@ -252,10 +306,130 @@ pub(super) fn swim(
             centre,
             false,
             look(a.elapsed, LOOK_START, LOOK_END, right),
-            0.94 + 0.06 * (a.elapsed * 4.).sin(),
+            smooth((shore_time - 2.) / 0.48) * (0.94 + 0.06 * (a.elapsed * 4.).sin()),
             night,
             a.elapsed,
         );
+    }
+    // The expanding rings bridge the two poses while the head is submerged.
+    let plunge = (shore_time - 1.45) / 1.05;
+    if (0.0..1.).contains(&plunge) {
+        let t = if a.elapsed < 2.5 { plunge } else { 1. - plunge };
+        let wake = if night {
+            Color32::from_rgb(121, 157, 182)
+        } else {
+            Color32::from_rgb(190, 238, 226)
+        };
+        for side in [-1., 1.] {
+            for i in [0., 0.22] {
+                let age = (t - i) / (1. - i);
+                if age < 0. {
+                    continue;
+                }
+                let radius = 12. + 28. * age;
+                let opacity = (age * std::f32::consts::PI).sin();
+                block(
+                    p,
+                    centre + Vec2::new(side * radius - 6., 2. + i * 12.),
+                    12.,
+                    2.,
+                    wake.gamma_multiply(opacity),
+                );
+                let height = age * (1. - age) * 48.;
+                block(
+                    p,
+                    centre + Vec2::new(side * (radius - 4.), -height),
+                    2.,
+                    4.,
+                    wake.gamma_multiply(opacity),
+                );
+            }
+        }
+    }
+}
+
+// Rasterise only during the tumble. Sampling the tucked sprite on the
+// pixel grid keeps its outline sharp when the feet point upwards.
+pub(super) fn roll(
+    p: &egui::Painter,
+    ground: Pos2,
+    right: bool,
+    elapsed: f32,
+    palette: crate::theme::Palette,
+) {
+    let t = smooth(elapsed / Antic::ROLL_TIME);
+    if t >= 1. {
+        draw_hippo(p, ground, right, Step::Still, Mood::Happy, palette);
+        return;
+    }
+    let mut sprite = [[Color32::TRANSPARENT; 38]; 36];
+    let mut paint = |x: f32, y: f32, w: f32, h: f32, c: Color32| {
+        for row in &mut sprite[(10. + y) as usize..(10. + y + h) as usize] {
+            for ink in &mut row[x as usize..(x + w) as usize] {
+                *ink = ink.blend(c);
+            }
+        }
+    };
+    hippo_pixels(
+        &mut paint,
+        Step::Tucked,
+        Mood::Worried,
+        palette,
+        Mouth::Closed,
+        false,
+    );
+    if t < 0.5 {
+        flames(paint, Antic::ROLL_START + elapsed, (1. - t * 2.).sqrt());
+    }
+    let (sin, cos) = (std::f32::consts::TAU * t).sin_cos();
+    let tuck = 1. - 0.29 * sin.abs();
+    let mut pose = [[Color32::TRANSPARENT; 38]; 38];
+    let mut bottom = 0;
+    for (y, row) in pose.iter_mut().enumerate() {
+        for (x, ink) in row.iter_mut().enumerate() {
+            let dx = x as f32 - 18.5;
+            let dy = y as f32 - 18.5;
+            let sx = ((dx * cos + dy * sin) / tuck + 19.).floor() as i32;
+            let sy = (dy * cos - dx * sin + 24.).floor() as i32;
+            if (0..38).contains(&sx) && (0..36).contains(&sy) {
+                *ink = sprite[sy as usize][sx as usize];
+                if *ink != Color32::TRANSPARENT {
+                    bottom = y;
+                }
+            }
+        }
+    }
+    // Plant the lowest occupied row and batch each run of matching inks.
+    for (y, row) in pose[..=bottom].iter().enumerate() {
+        let mut x = 0;
+        for run in row.chunk_by(|a, b| a == b) {
+            if run[0] != Color32::TRANSPARENT {
+                let left = if right { x } else { 38 - x - run.len() };
+                block(
+                    p,
+                    ground + Vec2::new(left as f32, 24. + y as f32 - bottom as f32) * SCALE,
+                    run.len() as f32 * SCALE,
+                    SCALE,
+                    run[0],
+                );
+            }
+            x += run.len();
+        }
+    }
+    if t >= 0.4 {
+        let u = (t - 0.4) / 0.6;
+        for i in 0..6 {
+            let side = if i % 2 == 0 { -1. } else { 1. };
+            let dx = side * (12. + u * (18. + (i / 2) as f32 * 9.));
+            let dy = 4. * u * (1. - u) * (5. + (i / 2) as f32 * 4.);
+            block(
+                p,
+                ground + Vec2::new(36. + dx, 48. - dy),
+                4.,
+                2.,
+                Color32::from_rgb(191, 161, 112).gamma_multiply(1. - u),
+            );
+        }
     }
 }
 
@@ -267,12 +441,23 @@ pub(super) fn wallow(
     palette: crate::theme::Palette,
 ) {
     let t = a.elapsed;
-    let amount = t.min(a.kind.duration() - t).clamp(0., 1.);
+    let amount = smooth(t.min(a.kind.duration() - t));
     let mud = Color32::from_rgb(102, 66, 53);
     let light = Color32::from_rgb(170, 111, 76);
     let water = origin + Vec2::new(38., 50. - 6. * amount);
     let width = (86. * amount).round();
-    block(p, water - Vec2::new(width / 2., 0.), width, 7., mud);
+    // Stepped edges keep the mud pool shallow and rounded as it spreads.
+    for (inset, y, height) in [(0., 0., 2.), (4., 2., 3.), (12., 5., 2.)] {
+        if width > 2. * inset {
+            block(
+                p,
+                water + Vec2::new(inset - width / 2., y),
+                width - 2. * inset,
+                height,
+                mud,
+            );
+        }
+    }
     let mut clip = p.clip_rect();
     clip.max.y = clip.max.y.min(water.y);
     let bob = Vec2::new(4. * (t * 6.).sin(), 10. + 3. * (t * 7.).sin()) * amount;
@@ -284,8 +469,9 @@ pub(super) fn wallow(
         Mood::Happy,
         palette,
     );
+    let light = light.gamma_multiply(amount);
     for i in 0..6 {
-        let f = (t * 1.6 + i as f32 / 6.).fract();
+        let f = (t * (1.35 + 0.1 * (i % 3) as f32) + i as f32 / 6.).fract();
         let side = if i % 2 == 0 { 1. } else { -1. };
         let offset = Vec2::new(side * (22. + 20. * f), -52. * f * (1. - f)) * amount;
         block(p, water + offset, 4., 3., light);
@@ -296,6 +482,126 @@ pub(super) fn wallow(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn turns_ease_near_the_edge_without_jumping_at_ignition_or_roll() {
+        let at = |phase, elapsed| {
+            bank_position(
+                phase,
+                Some(Playing {
+                    kind: Antic::SmokeFire,
+                    elapsed,
+                }),
+            )
+        };
+        for edge in [0., 1.] {
+            let delta = if edge == 0. { 0.02 } else { -0.02 };
+            let x = edge + delta;
+            for time in [Antic::SPARK, Antic::ROLL_START] {
+                assert!((at(x, time) - x).abs() < 0.0001);
+            }
+            assert!((at(x, 2.) - edge).abs() < 0.01);
+            assert!((at(x, 2.) - at(2. - x, 2.)).abs() < 0.0001);
+            assert_eq!(at(edge, 2.), edge);
+        }
+    }
+
+    #[test]
+    fn swimmer_disappears_beneath_the_surface_between_poses() {
+        let ctx = egui::Context::default();
+        for elapsed in [2., 7.] {
+            let output = ctx.run_ui(Default::default(), |ui| {
+                swim(
+                    ui.painter(),
+                    Pos2::new(100., 20.),
+                    true,
+                    Playing {
+                        kind: Antic::Swim,
+                        elapsed,
+                    },
+                    crate::theme::Palette::new(false),
+                    false,
+                );
+            });
+            let mut visible = 0;
+            for shape in &output.shapes {
+                if let egui::Shape::Rect(r) = &shape.shape {
+                    assert_ne!(r.fill, HIPPO_BODY);
+                    visible += usize::from(r.fill.a() > 0);
+                }
+            }
+            assert!(visible >= 4);
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn fire_dash_turns_at_both_edges_and_stays_in_bounds_during_the_roll() {
+        for start in [0.01, 0.35, 0.99, 1.01, 1.35, 1.99] {
+            for dt in [0.016, 0.1, 0.19] {
+                let mut phase = start;
+                let mut elapsed = 0.;
+                let mut turns = 0;
+                while elapsed < Antic::SmokeFire.duration() {
+                    let next = cross(
+                        phase,
+                        Playing {
+                            kind: Antic::SmokeFire,
+                            elapsed,
+                        },
+                        dt,
+                    );
+                    assert!((0.0..2.).contains(&next));
+                    if elapsed + dt <= Antic::SPARK {
+                        assert_eq!(next, start);
+                    }
+                    if phase.floor() != next.floor() {
+                        assert!(elapsed < Antic::ROLL_START);
+                        turns += 1;
+                    }
+                    phase = next;
+                    elapsed += dt;
+                }
+                assert!(turns >= 2);
+                let expected = if start.fract() > 0.8 {
+                    2. - start
+                } else {
+                    start
+                };
+                assert!((phase - expected - 0.18).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn roll_extinguishes_flames_when_the_back_touches_down() {
+        let ctx = egui::Context::default();
+        for right in [false, true] {
+            for frame in 0..=16 {
+                let out = ctx.run_ui(Default::default(), |ui| {
+                    roll(
+                        ui.painter(),
+                        Pos2::new(50., 20.),
+                        right,
+                        frame as f32 / 10.,
+                        crate::theme::Palette::new(true),
+                    );
+                });
+                let mut burning = false;
+                let mut grounded = false;
+                for shape in &out.shapes {
+                    if let egui::Shape::Rect(r) = &shape.shape {
+                        burning |= r.fill == Color32::from_rgb(255, 103, 22);
+                        assert!(r.rect.top() >= 0. && r.rect.bottom() <= 72.);
+                        grounded |= r.rect.bottom() == 70.;
+                    }
+                }
+                assert!(grounded);
+                assert_eq!(burning, frame < 6);
+                out.drop_without_applying_deltas();
+            }
+        }
+    }
+
     #[test]
     fn distant_swimmers_share_the_foreground_colours_day_and_night() {
         let ctx = egui::Context::default();

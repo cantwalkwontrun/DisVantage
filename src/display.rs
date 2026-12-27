@@ -397,15 +397,39 @@ fn verify_modes(expected: &Snapshot, actual: &Snapshot, retained_only: bool) -> 
 }
 
 fn wait_for_snapshot(expected: &Snapshot) -> AppResult<()> {
-    let mut error = String::new();
+    wait_for_verified(|actual| verify_snapshot(expected, actual)).map(drop)
+}
+
+// A missing or invalid reading breaks the run, including when the next
+// snapshot would otherwise match a reading from before the interruption.
+fn consecutive(previous: &mut Option<Snapshot>, current: Option<Snapshot>) -> bool {
+    let matches = previous
+        .as_ref()
+        .zip(current.as_ref())
+        .is_some_and(|(last, now)| verify_snapshot(last, now).is_ok());
+    *previous = current;
+    matches
+}
+
+fn wait_for_verified(check: impl Fn(&Snapshot) -> AppResult<()>) -> AppResult<Snapshot> {
+    let mut previous = None;
+    let mut reason = "Display configuration did not stabilise.".to_string();
     for _ in 0..10 {
-        match query(false).and_then(|actual| verify_snapshot(expected, &actual)) {
-            Ok(()) => return Ok(()),
-            Err(e) => error = e,
+        let current = query(false).and_then(|s| {
+            check(&s)?;
+            Ok(s)
+        });
+        if let Err(e) = &current {
+            reason = e.clone();
+        }
+        if consecutive(&mut previous, current.ok())
+            && let Some(snapshot) = previous.take()
+        {
+            return Ok(snapshot);
         }
         thread::sleep(Duration::from_millis(200));
     }
-    Err(error)
+    Err(reason)
 }
 
 // Geometry is deliberately rebased to the requested primary; every other
@@ -438,15 +462,7 @@ fn wait_for_primary_change(
     original: &Snapshot,
     desired: &BTreeMap<String, Geometry>,
 ) -> AppResult<()> {
-    let mut error = String::new();
-    for _ in 0..10 {
-        match query(false).and_then(|actual| verify_primary_change(original, desired, &actual)) {
-            Ok(()) => return Ok(()),
-            Err(e) => error = e,
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
-    Err(error)
+    wait_for_verified(|actual| verify_primary_change(original, desired, actual)).map(drop)
 }
 
 fn restore_with(
@@ -460,21 +476,6 @@ fn restore_with(
         })?;
     }
     verify()
-}
-
-fn wait_for(expected: &BTreeMap<String, Geometry>) -> AppResult<()> {
-    let mut error = String::new();
-    for _ in 0..10 {
-        match query(false)
-            .and_then(|s| geometry(&s))
-            .and_then(|g| verify_geometry(expected, &g))
-        {
-            Ok(()) => return Ok(()),
-            Err(e) => error = e,
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
-    Err(error)
 }
 
 fn source_mode(
@@ -710,49 +711,36 @@ pub fn apply(
         if code != 0 {
             return Err(format!("Windows activation failed ({code})."));
         }
-        let mut current = None;
-        let mut stable = 0;
+        let mut previous = None;
+        let mut stable = None;
         for _ in 0..10 {
-            if let Ok(s) = query(false) {
-                if let Ok(g) = geometry(&s) {
-                    if g.keys().cloned().collect::<BTreeSet<_>>() == *wanted {
-                        let desired = if primary.is_some() {
-                            corrected_geometry_with_primary(&before, &g, fallback, primary)?
-                        } else {
-                            corrected_geometry(&before, &g, fallback)?
-                        };
-                        if desired == g {
-                            stable += 1;
-                            if stable >= 2 {
-                                verify_retained_topology(&original, &desired, &s)?;
-                                return Ok(());
-                            }
-                        } else {
-                            stable = 0;
-                        }
-                        current = Some((s, desired));
-                    } else {
-                        current = None;
-                        stable = 0;
-                    }
+            let current = query(false)
+                .ok()
+                .filter(|s| geometry(s).is_ok_and(|g| g.keys().eq(wanted.iter())));
+            if consecutive(&mut previous, current)
+                && let Some(now) = previous.as_ref()
+            {
+                let g = geometry(now)?;
+                let desired = if primary.is_some() {
+                    corrected_geometry_with_primary(&before, &g, fallback, primary)?
                 } else {
-                    current = None;
-                    stable = 0;
+                    corrected_geometry(&before, &g, fallback)?
+                };
+                if desired == g {
+                    return verify_retained_topology(&original, &desired, now);
                 }
+                stable = Some(desired);
             } else {
-                current = None;
-                stable = 0;
+                stable = None;
             }
             thread::sleep(Duration::from_millis(200));
         }
-        let (s, desired) = current.ok_or(
-            "Windows activated a different monitor set. The request could not be verified.",
-        )?;
-        persist(&correction(&s, &desired)?, primary.is_none())?;
-        wait_for(&desired)?;
-        let verified = query(false)?;
-        verify_retained_topology(&original, &desired, &verified)?;
-        Ok(())
+        let desired =
+            stable.ok_or("Windows did not settle on a consistent display configuration.")?;
+        let last = previous.ok_or("Missing display snapshot.")?;
+        verify_snapshot(&last, &query(false)?)?;
+        persist(&correction(&last, &desired)?, primary.is_none())?;
+        wait_for_verified(|s| verify_retained_topology(&original, &desired, s)).map(drop)
     })();
     finish_transaction(transaction, || {
         restore_with(
@@ -964,6 +952,20 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn settling_restarts_after_geometry_mode_or_detection_changes() {
+        let mut previous = None;
+        let mut s = active_snapshot();
+        assert!(!consecutive(&mut previous, Some(s.clone())));
+        s.entries[0].monitor.geometry.as_mut().unwrap().width = 1280;
+        assert!(!consecutive(&mut previous, Some(s.clone())));
+        s.entries[0].path.targetInfo.refreshRate.Numerator = 50000;
+        assert!(!consecutive(&mut previous, Some(s.clone())));
+        assert!(!consecutive(&mut previous, None));
+        assert!(!consecutive(&mut previous, Some(s.clone())));
+        assert!(consecutive(&mut previous, Some(s)));
     }
 
     fn active_snapshot() -> Snapshot {

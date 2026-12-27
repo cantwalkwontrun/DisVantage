@@ -80,7 +80,14 @@ Choose **Save settings** to keep the look. Each option adapts to light and dark
 appearance and blends into the riverbank. **Riverlight** is the original gradient.
 
 A small pixel hippo stays in the footer on every tab, including when no status
-message is shown. Its riverbank follows sunrise and sunset independently of the
+message is shown. The river shifts from peach at dawn through blue skies and amber dusk
+to deep indigo at night. Reflections follow the sun and the moon. The lit portion of the moon
+is estimated offline from UTC and mirrored in the southern hemisphere. Its path
+across the sky is decorative, following sunset to sunrise. The hippo’s shadow disappears at night.
+Clouds drift past at random and gather for occasional simulated showers. Rain
+puts out any flames and prevents new ones until the shower clears.
+
+The riverbank follows sunrise and sunset independently of the
 app theme. By default a representative city in the current Windows time zone
 is used. Fixed offsets and unrecognised zones use 06:00–18:00 local time.
 For closer timings, open **Settings → Riverbank sunrise and sunset**, clear
@@ -99,7 +106,9 @@ bumps into a side and rarely catches cartoon fire. Smoking has a 45% chance
 per idle-event roll. The hippo can also wallow, gallop, swim, splash and
 shake off water. Smaller hippos swim across the river, pause to look towards
 you, then swim away or submerge. Ripples travel across the water during gusts.
-Toilet humour and the smoking-to-fire sequence are rarer. All antics are enabled with no off
+Toilet humour is rare. While the hippo is smoking, an occasional dry headwind
+can blow an ember onto its back. The hippo gallops back and forth, then rolls
+to put out the flames. All antics are enabled with no off
 switch. They are visual only, use visible idle time, and yield to app reactions.
 The tray menu also provides **Turn off all displays** for the same sleep action.
 Click or right-click a monitor in the diagram for **Disable display**;
@@ -147,7 +156,10 @@ Choose **Later** to dismiss it or **Install update** to download the executable
 from the official GitHub release. Save any pending settings first. Installation
 requires write access to the application folder. DisVantage checks the size and
 SHA-256 digest against GitHub’s release metadata and keeps the previous
-executable as a versioned `.bak` file alongside the app. The app restarts without
+executable as a timestamped `.bak` file alongside the app. This verified copy
+finishes the update after the original process exits. It replaces the executable
+in a single rename and waits up to 30 seconds for the new instance to acquire
+the app lock and initialise its window. The app restarts without
 applying a startup profile on that launch. Use **Release notes** for the full
 GitHub release.
 
@@ -161,7 +173,7 @@ tray if its icon is available. Manual checks always give you the choice.
 numbers are eligible, so a rebuilt asset under the same tag cannot replace a
 local build.
 
-If the replacement cannot be launched, DisVantage attempts to restore the
+If the replacement fails to confirm startup, DisVantage attempts to restore the
 previous executable. For manual recovery after a later startup failure, close
 DisVantage, keep a copy of the failed build and restore the backup under the
 original executable name. Check settings format compatibility below. Release

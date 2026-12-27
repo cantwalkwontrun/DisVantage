@@ -249,112 +249,235 @@ fn verified(data: &[u8], release: &Release) -> bool {
     data.len() == release.size && sha256(data).as_ref() == Some(&release.digest)
 }
 
-fn move_new(src: &Path, dst: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::MoveFileW;
-    let wide = |p: &Path| {
-        p.as_os_str()
-            .encode_wide()
-            .chain(Some(0))
-            .collect::<Vec<_>>()
-    };
-    // Unlike std::fs::rename this never replaces an existing destination.
-    if unsafe { MoveFileW(wide(src).as_ptr(), wide(dst).as_ptr()) } == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+type InstallResult = Result<(), &'static str>;
+const WRITE_ERROR: &str = "Could not prepare the update. Check folder permissions and free space.";
+const VERIFY_ERROR: &str = "The download failed verification. The existing app has been kept.";
+const RESTORED: &str = "Update failed. The previous executable was restored.";
+const RECOVER: &str =
+    "Could not restore automatically. Keep the verified .bak file in the app folder.";
+const READY_ARG: &str = "--update-ready=";
+
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*};
+
+fn event_name(id: &str) -> Vec<u16> {
+    format!("Local\\DisVantageReady-{id}")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect()
+}
+
+// Signal only after the helper has verified its inputs or the replacement
+// owns the instance lock and has completed its first UI pass.
+pub fn signal_ready(id: &str) {
+    unsafe {
+        let raw = OpenEventW(EVENT_MODIFY_STATE, 0, event_name(id).as_ptr());
+        if !raw.is_null() {
+            let event = OwnedHandle::from_raw_handle(raw);
+            SetEvent(event.as_raw_handle());
+        }
     }
 }
 
-type InstallResult = Result<(), &'static str>;
-const WRITE_ERROR: &str =
-    "Could not write to the app folder. Check folder permissions and free space.";
-const VERIFY_ERROR: &str = "The download failed verification. The existing app has been kept.";
+fn launch_ready(mut cmd: Command) -> io::Result<()> {
+    let id = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let event = unsafe {
+        let raw = CreateEventW(ptr::null(), 1, 0, event_name(&id).as_ptr());
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        OwnedHandle::from_raw_handle(raw)
+    };
+    #[cfg(test)]
+    cmd.env("DV_FIXTURE_READY", &id);
+    #[cfg(not(test))]
+    cmd.arg(format!("{READY_ARG}{id}"));
+    let mut child = cmd.spawn()?;
+    let handles = [child.as_raw_handle(), event.as_raw_handle()];
+    let status = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 30000) };
+    if status == WAIT_OBJECT_0 + 1 {
+        #[cfg(test)]
+        assert_eq!(
+            unsafe { WaitForSingleObject(child.as_raw_handle(), 5000) },
+            WAIT_OBJECT_0
+        );
+        return Ok(());
+    }
+    if status != WAIT_OBJECT_0 {
+        // Only the uninitialised process started by this call may be stopped.
+        child.kill()?;
+        unsafe {
+            WaitForSingleObject(child.as_raw_handle(), 5000);
+        }
+    }
+    Err(io::Error::other("Update process did not confirm startup"))
+}
 
+pub fn ready_id(args: &[String]) -> Option<String> {
+    args.iter()
+        .find_map(|arg| arg.strip_prefix(READY_ARG))
+        .map(str::to_owned)
+}
+
+fn write_new(path: &Path, data: &[u8]) -> InstallResult {
+    let mut file = fs::File::create_new(path).map_err(|_| WRITE_ERROR)?;
+    let written = file.write_all(data).and_then(|_| file.sync_all());
+    drop(file);
+    if written.is_err() || !fs::read(path).is_ok_and(|bytes| bytes == data) {
+        let _ = fs::remove_file(path);
+        return Err(WRITE_ERROR);
+    }
+    Ok(())
+}
+
+fn with_verified_file<T>(
+    path: &Path,
+    expected: &[u8],
+    run: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)?;
+    let mut data = Vec::new();
+    (&mut file)
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut data)?;
+    if data != expected {
+        return Err(io::Error::other(VERIFY_ERROR));
+    }
+    run()
+}
+
+// Both renames replace an existing directory entry on the same volume.
+// The backup remains intact even if restoration fails.
 fn replace(
     exe: &Path,
-    bytes: &[u8],
-    release: &Release,
+    staged: &Path,
+    old: &[u8],
+    new: &[u8],
     launch: impl FnOnce(&Path) -> io::Result<()>,
 ) -> InstallResult {
-    if !verified(bytes, release) {
+    if !fs::read(exe).is_ok_and(|d| d == old) || !fs::read(staged).is_ok_and(|d| d == new) {
         return Err(VERIFY_ERROR);
     }
-    let old = fs::read(exe).map_err(|_| WRITE_ERROR)?;
-    let dir = exe.parent().ok_or(WRITE_ERROR)?;
+    fs::rename(staged, exe).map_err(|_| WRITE_ERROR)?;
+    if with_verified_file(exe, new, || launch(exe)).is_ok() {
+        return Ok(());
+    }
+    crate::store::atomic_write(exe, old).map_err(|_| RECOVER)?;
+    if !fs::read(exe).is_ok_and(|data| data == old) {
+        return Err(RECOVER);
+    }
+    Err(RESTORED)
+}
+
+fn restart(exe: &Path, tray: bool) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.arg("--after-update");
+    if tray {
+        cmd.arg("--return-to-tray");
+    }
+    cmd
+}
+
+fn install(release: &Release, tray: bool) -> InstallResult {
+    let exe = std::env::current_exe().map_err(|_| WRITE_ERROR)?;
+    let bytes =
+        fetch(Some(release)).ok_or("Download failed. Check your connection and try again.")?;
+    if !verified(&bytes, release) {
+        return Err(VERIFY_ERROR);
+    }
+    let old = fs::read(&exe).map_err(|_| WRITE_ERROR)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| WRITE_ERROR)?
         .as_millis();
-    let backup = dir.join(format!("DisVantage-v{CURRENT}-{stamp}.bak"));
-    let staged = dir.join(format!("DisVantage-{stamp}.pending"));
-    let mut file = fs::File::create_new(&staged).map_err(|_| WRITE_ERROR)?;
-    let written = file.write_all(bytes).and_then(|_| file.sync_all());
-    drop(file);
+    let mut name = exe.as_os_str().to_owned();
+    name.push(format!(".{stamp}.bak"));
+    let backup = std::path::PathBuf::from(name);
+    let staged = backup.with_extension("pending");
+    write_new(&backup, &old)?;
     let result = (|| {
-        written.map_err(|_| WRITE_ERROR)?;
-        if !fs::read(&staged).is_ok_and(|data| verified(&data, release)) {
-            return Err(VERIFY_ERROR);
+        write_new(&staged, &bytes)?;
+        let mut cmd = Command::new(&backup);
+        cmd.arg("--finish-update")
+            .arg(std::process::id().to_string())
+            .arg(&release.digest);
+        if tray {
+            cmd.arg("--return-to-tray");
         }
-        // Windows permits renaming a running executable but not overwriting it.
-        move_new(exe, &backup).map_err(|_| WRITE_ERROR)?;
-        let restore = || {
-            if move_new(&backup, exe).is_ok() && fs::read(exe).is_ok_and(|data| data == old) {
-                Err("Update failed. The previous executable was restored.")
-            } else {
-                Err(
-                    "Automatic recovery failed. Check the .bak file in the app folder before exiting.",
-                )
-            }
-        };
-        if !fs::read(&backup).is_ok_and(|data| data == old) || move_new(&staged, exe).is_err() {
-            return restore();
+        let result = with_verified_file(&backup, &old, || launch_ready(cmd));
+        if result.is_err() {
+            let _ = fs::remove_file(&staged);
         }
-        // Hold a read-only Windows handle through process creation so the
-        // verified file cannot be replaced between the final check and launch.
-        let start = || -> io::Result<()> {
-            use std::io::Read;
-            use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-            let mut file = fs::OpenOptions::new()
-                .read(true)
-                .share_mode(FILE_SHARE_READ)
-                .open(exe)?;
-            let mut data = Vec::with_capacity(release.size);
-            (&mut file)
-                .take(release.size as u64 + 1)
-                .read_to_end(&mut data)?;
-            if !verified(&data, release) {
-                return Err(io::Error::other(VERIFY_ERROR));
-            }
-            launch(exe)
-        };
-        if start().is_err() {
-            move_new(exe,&staged).map_err(|_| {
-                "Could not restart. The previous executable is in the app folder as a .bak file."
-            })?;
-            return restore();
-        }
-        Ok(())
+        result.map_err(|_| "Could not start the update helper. The existing app has been kept.")
     })();
     if result.is_err() {
-        let _ = fs::remove_file(staged);
+        let _ = fs::remove_file(backup);
     }
     result
 }
 
-fn install(release: &Release, return_to_tray: bool) -> InstallResult {
-    let exe = std::env::current_exe().map_err(|_| WRITE_ERROR)?;
-    let bytes =
-        fetch(Some(release)).ok_or("Download failed. Check your connection and try again.")?;
-    replace(&exe, &bytes, release, |path| {
-        let mut restart = Command::new(path);
-        restart.arg("--after-update");
-        if return_to_tray {
-            restart.arg("--return-to-tray");
+pub fn finish(args: &[String]) -> InstallResult {
+    let backup = std::env::current_exe().map_err(|_| WRITE_ERROR)?;
+    let staged = backup.with_extension("pending");
+    let base = backup.with_extension("");
+    let exe = base.with_extension("");
+    if backup.extension() != Some("bak".as_ref())
+        || base
+            .extension()
+            .and_then(|s| s.to_str()?.parse::<u128>().ok())
+            .is_none()
+        || !exe
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(VERIFY_ERROR);
+    }
+    let id = ready_id(args).ok_or(VERIFY_ERROR)?;
+    let pid = args
+        .get(2)
+        .and_then(|x| x.parse().ok())
+        .ok_or(VERIFY_ERROR)?;
+    let parent = unsafe {
+        let raw = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if raw.is_null() {
+            return Err(WRITE_ERROR);
         }
-        restart.spawn().map(|_| ())
-    })
+        OwnedHandle::from_raw_handle(raw)
+    };
+    let old = fs::read(&backup).map_err(|_| WRITE_ERROR)?;
+    let new = fs::read(&staged).map_err(|_| WRITE_ERROR)?;
+    if sha256(&new).as_ref() != args.get(3) || !fs::read(&exe).is_ok_and(|d| d == old) {
+        return Err(VERIFY_ERROR);
+    }
+    signal_ready(&id);
+    if unsafe { WaitForSingleObject(parent.as_raw_handle(), 30000) } != WAIT_OBJECT_0 {
+        let _ = fs::remove_file(staged);
+        return Err("The previous instance did not exit. The update was cancelled.");
+    }
+    let tray = args.iter().any(|a| a == "--return-to-tray");
+    let result = replace(&exe, &staged, &old, &new, |path| {
+        launch_ready(restart(path, tray))
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(staged);
+        if fs::read(&exe).is_ok_and(|d| d == old) {
+            let _ = with_verified_file(&exe, &old, || restart(&exe, tray).spawn());
+        }
+    }
+    result
 }
 
 const DAY: Duration = Duration::from_secs(86400);
@@ -375,6 +498,7 @@ pub struct Updates {
     pub error: Option<&'static str>,
     pub manual: bool,
     pub return_to_tray: bool,
+    pub startup_signal: Option<String>,
     pub next: Option<Instant>,
 }
 
@@ -702,24 +826,31 @@ mod tests {
         let exe = dir.join("fixture.bin");
         fs::write(&exe, b"previous").unwrap();
         let r = release();
-        assert_eq!(replace(&exe, b"abd", &r, |_| panic!()), Err(VERIFY_ERROR));
-        assert_eq!(replace(&exe, b"ab", &r, |_| panic!()), Err(VERIFY_ERROR));
-        assert!(replace(&exe, b"abc", &r, |_| Err(io::Error::other("test"))).is_err());
+        let stage = dir.join("fixture.pending");
+        assert!(!verified(b"abd", &r));
+        assert!(!verified(b"ab", &r));
+        write_new(&stage, b"abd").unwrap();
+        assert_eq!(
+            replace(&exe, &stage, b"previous", b"abc", |_| panic!()),
+            Err(VERIFY_ERROR)
+        );
         assert_eq!(fs::read(&exe).unwrap(), b"previous");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        replace(&exe, b"abc", &r, |p| {
+        fs::remove_file(&stage).unwrap();
+        write_new(&stage, b"abc").unwrap();
+        assert_eq!(
+            replace(&exe, &stage, b"previous", b"abc", |_| Err(
+                io::Error::other("test")
+            )),
+            Err(RESTORED)
+        );
+        assert_eq!(fs::read(&exe).unwrap(), b"previous");
+        write_new(&stage, b"abc").unwrap();
+        replace(&exe, &stage, b"previous", b"abc", |p| {
             assert_eq!(fs::read(p)?, b"abc");
             Ok(())
         })
         .unwrap();
-        let backup = fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .find(|e| e.path().extension().unwrap() == "bak")
-            .unwrap();
-        assert_eq!(fs::read(backup.path()).unwrap(), b"previous");
         fs::remove_file(exe).unwrap();
-        fs::remove_file(backup.path()).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 
@@ -770,63 +901,62 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Copies the test harness and exercises Windows running-file replacement."]
+    #[ignore = "Exercises the backup helper and startup signal using disposable Windows executables."]
     fn running_copy_can_restart() {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
         let run = |path: &Path, stage: &str| {
-            Command::new(path)
-                .args([
-                    "--exact",
-                    "updates::tests::running_copy_can_restart",
-                    "--ignored",
-                ])
-                .env("DV_TEST_RESTART_STAGE", stage)
-                .creation_flags(CREATE_NO_WINDOW)
-                .output()
+            let mut cmd = Command::new(path);
+            cmd.args([
+                "--exact",
+                "updates::tests::running_copy_can_restart",
+                "--ignored",
+            ])
+            .env("DV_TEST_RESTART_STAGE", stage)
+            .creation_flags(CREATE_NO_WINDOW);
+            cmd
         };
         let source = std::env::current_exe().unwrap();
         match std::env::var("DV_TEST_RESTART_STAGE").as_deref() {
-            Ok("new") => return,
-            Ok("old") => {
-                assert_eq!(source.file_name().unwrap(), "dv-restart-fixture.exe");
+            Ok("new") => {
+                signal_ready(&std::env::var("DV_FIXTURE_READY").unwrap());
+                std::thread::sleep(Duration::from_millis(250));
+                return;
+            }
+            Ok("failed") => return,
+            Ok("helper") => {
+                assert_eq!(source.file_name().unwrap(), "fixture.exe.12.bak");
+                let exe = source.with_file_name("fixture.exe");
+                let stage = source.with_extension("pending");
                 let bytes = fs::read(&source).unwrap();
-                let r = Release {
-                    size: bytes.len(),
-                    digest: sha256(&bytes).unwrap(),
-                    ..release()
-                };
-                replace(&source, &bytes, &r, |p| {
-                    let output = run(p, "new")?;
-                    assert!(output.status.success());
-                    Ok(())
-                })
-                .unwrap();
+                let old = b"previous";
+                write_new(&exe, old).unwrap();
+                write_new(&stage, &bytes).unwrap();
+                assert_eq!(
+                    replace(&exe, &stage, old, &bytes, |p| launch_ready(run(
+                        p, "failed"
+                    ))),
+                    Err(RESTORED)
+                );
+                assert_eq!(fs::read(&exe).unwrap(), old);
+                write_new(&stage, &bytes).unwrap();
+                replace(&exe, &stage, old, &bytes, |p| launch_ready(run(p, "new"))).unwrap();
                 return;
             }
             _ => {}
         }
         let dir = std::env::temp_dir().join(format!("dv-restart-test-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
-        let exe = dir.join("dv-restart-fixture.exe");
-        fs::copy(&source, &exe).unwrap();
-        let result = run(&exe, "old").unwrap();
+        let backup = dir.join("fixture.exe.12.bak");
+        fs::copy(&source, &backup).unwrap();
+        let result = run(&backup, "helper").output().unwrap();
         assert!(
             result.status.success(),
             "{}",
             String::from_utf8_lossy(&result.stdout)
         );
-        let backup = fs::read_dir(&dir)
-            .unwrap()
-            .flatten()
-            .find(|e| e.path().extension().unwrap() == "bak")
-            .unwrap();
-        assert_eq!(
-            fs::metadata(backup.path()).unwrap().len(),
-            fs::metadata(&source).unwrap().len()
-        );
-        fs::remove_file(exe).unwrap();
-        fs::remove_file(backup.path()).unwrap();
+        fs::remove_file(dir.join("fixture.exe")).unwrap();
+        fs::remove_file(backup).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 

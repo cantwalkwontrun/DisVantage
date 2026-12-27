@@ -25,6 +25,7 @@ pub struct State {
     pub reliable: bool,
     pub busy: bool,
     pub checking_updates: bool,
+    pub installing: bool,
     pub modal_active: bool,
     pub storage_ok: bool,
     pub can_apply: bool,
@@ -117,6 +118,13 @@ impl Item {
 }
 
 fn items(state: &State) -> Vec<Item> {
+    if state.installing {
+        return vec![Item::action(
+            "Installing update…",
+            TrayEvent::CheckUpdates,
+            false,
+        )];
+    }
     let editable = state.storage_ok;
     let monitors_editable = editable && !state.busy && !state.modal_active;
     let profiles = state
@@ -770,6 +778,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn installing_menu_offers_no_ignored_commands() {
+        let rows = items(&State {
+            installing: true,
+            storage_ok: true,
+            ..Default::default()
+        });
+        assert!(
+            !rows.is_empty()
+                && rows
+                    .iter()
+                    .all(|row| !row.enabled && row.children.is_empty())
+        );
+    }
     #[test]
     fn menu_respects_taskbars_on_all_edges_and_negative_coordinates() {
         let work = RECT {

@@ -472,6 +472,7 @@ impl Application {
         if restarting {
             app.startup_pending = false;
             app.updates.return_to_tray = return_to_tray;
+            app.updates.startup_signal = updates::ready_id(&std::env::args().collect::<Vec<_>>());
         }
         app.scan(&cc.egui_ctx);
         app
@@ -693,7 +694,8 @@ impl Application {
     fn monitor_scan_delay(&self, now: Instant) -> Option<Duration> {
         if self.shutting_down()
             || self.busy
-            || self.modal_active()
+            || self.updates.installing.is_some()
+            || self.display_dialog_active()
             || self.display_off_due.is_some()
         {
             return None;
@@ -1214,11 +1216,10 @@ impl Application {
             .on_hover_text(format!("{label} · Click for display actions"))
     }
     fn modal_active(&self) -> bool {
-        self.updates.open
-            || self.updates.installing.is_some()
-            || self.save_dialog
-            || self.pending.is_some()
-            || self.delete_profile.is_some()
+        self.updates.open || self.updates.installing.is_some() || self.display_dialog_active()
+    }
+    fn display_dialog_active(&self) -> bool {
+        self.save_dialog || self.pending.is_some() || self.delete_profile.is_some()
     }
     fn shutting_down(&self) -> bool {
         self.exit || self.close_when_done
@@ -1558,6 +1559,7 @@ impl Application {
             }
             state.reliable = self.reliable;
             state.busy = self.busy;
+            state.installing = self.updates.installing.is_some();
             state.checking_updates = self.updates.checking.is_some();
             state.modal_active = self.modal_active();
             state.storage_ok = self.storage_ok;
@@ -2797,11 +2799,9 @@ impl Application {
             return;
         }
         if self.shutting_down()
-            || self.busy
+            || (self.busy && !self.updates.open)
             || self.display_off_due.is_some()
-            || self.save_dialog
-            || self.pending.is_some()
-            || self.delete_profile.is_some()
+            || self.display_dialog_active()
         {
             return;
         }
@@ -2809,7 +2809,11 @@ impl Application {
             return;
         };
         self.updates.open = true;
-        let warning = self.update_warning();
+        let warning = if self.busy {
+            Some("Checking connected monitors…")
+        } else {
+            self.update_warning()
+        };
         match updates::dialog(
             ctx,
             release,
@@ -3157,6 +3161,9 @@ impl eframe::App for Application {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
         self.dialogs(&ctx);
+        if let Some(id) = self.updates.startup_signal.take() {
+            updates::signal_ready(&id);
+        }
         self.sync_live_preferences(&ctx);
         self.publish_tray_state();
         // A modal may have closed during this UI pass; resume its scan deadline.
@@ -3190,6 +3197,12 @@ fn main() {
                 }
                 std::process::exit(1);
             }
+        }
+        return;
+    }
+    if args.get(1).is_some_and(|arg| arg == "--finish-update") {
+        if let Err(error) = updates::finish(&args) {
+            show_error(error);
         }
         return;
     }
@@ -5453,6 +5466,18 @@ mod tests {
             block(&mut candidate);
             assert!(!candidate.auto_install_allowed());
         }
+    }
+
+    #[test]
+    fn update_preview_allows_passive_detection_but_blocks_display_changes() {
+        let mut app = application();
+        app.updates.open = true;
+        app.display_change_due = Some(Instant::now());
+        assert_eq!(app.monitor_scan_delay(Instant::now()), Some(Duration::ZERO));
+        assert!(!app.can_apply());
+        let (_tx, rx) = mpsc::channel();
+        app.updates.installing = Some(rx);
+        assert_eq!(app.monitor_scan_delay(Instant::now()), None);
     }
 
     #[test]

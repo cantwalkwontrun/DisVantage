@@ -19,6 +19,7 @@ const MOUTH_INTERIOR: Color32 = Color32::from_rgb(93, 44, 61);
 const IVORY: Color32 = Color32::from_rgb(255, 237, 182);
 const GRASS: Color32 = Color32::from_rgb(82, 153, 73);
 pub(crate) const HIPPO_BODY: Color32 = Color32::from_rgb(155, 162, 187);
+mod weather;
 mod wildlife;
 const REACTION_DURATION: Duration = Duration::from_millis(2500);
 
@@ -151,6 +152,7 @@ pub struct Runner {
     pub background: u8,
     phase: f32,
     river_time: f32,
+    weather: weather::Weather,
     last_time: Option<f64>,
     sleeping: bool,
     reaction: Option<(Mood, Instant)>,
@@ -271,16 +273,7 @@ impl Runner {
             && self.antics.moving()
             && travel > 0.0
         {
-            let speed = if self
-                .antics
-                .playing
-                .is_some_and(|active| matches!(active.kind, Antic::Fire | Antic::SmokeFire))
-            {
-                56.0
-            } else {
-                32.0
-            };
-            self.phase = (self.phase + elapsed * speed / travel).rem_euclid(2.0);
+            self.phase = (self.phase + elapsed * 32. / travel).rem_euclid(2.0);
         }
         let before = self.antics.playing;
         self.antics.advance(
@@ -289,16 +282,13 @@ impl Runner {
             old_direction != (self.phase < 1.0),
         );
         if motion && !talking && mood == Mood::Content {
+            self.weather.advance(elapsed);
             self.river_time = (self.river_time + elapsed) % wildlife::CYCLE;
             if let Some(a) = before {
                 self.phase = wildlife::cross(self.phase, a, elapsed);
             }
         }
-        let fraction = if self.phase < 1. {
-            self.phase
-        } else {
-            2.0 - self.phase
-        };
+        let fraction = wildlife::bank_position(self.phase, self.antics.playing);
         let origin = egui::pos2(
             lane.left() + fraction * travel,
             lane.bottom() - SPRITE_SIZE.y,
@@ -312,15 +302,30 @@ impl Runner {
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
         let awake = !self.sleeping && mood != Mood::Surprised;
         self.preview_until = self.preview_until.filter(|end| now < *end);
-        let night = self.sun.night(location) ^ self.preview_until.is_some();
+        let mut sky = self.sun.sky(location);
+        if self.preview_until.is_some() {
+            sky = sun::Sky {
+                dark: !sky.dark,
+                progress: 0.5,
+                ..sky
+            };
+        }
+        let night = sky.dark;
         self.riverbank
-            .paint(&painter, lane, night, elapsed, motion && awake);
+            .paint(&painter, lane, sky, elapsed, motion && awake);
         crate::theme::blend_sky(&painter, lane, ui.visuals().dark_mode, self.background);
         if motion && awake {
+            let (headwind, onset) = self.riverbank.headwind(facing_right, elapsed);
+            self.antics.ember(headwind, onset);
+            self.weather.quench(&mut self.antics);
+            self.weather
+                .paint(&painter, lane, night, self.riverbank.wind());
             wildlife::background(&painter, lane, self.river_time, night);
         }
         if !motion {
-            draw_shadow(&painter, origin.round(), facing_right, 0.);
+            if !night {
+                draw_shadow(&painter, origin.round(), facing_right, 0.);
+            }
             draw_hippo(
                 &painter,
                 origin.round(),
@@ -411,7 +416,7 @@ fn draw_scene(
                 // One beat to crouch on take-off and landing. Keep the feet
                 // tucked in flight instead of continuing to run through the air.
                 let flight = ((progress - 0.12) / 0.76).clamp(0., 1.);
-                lift = (32. * flight * (1. - flight)).round();
+                lift = 32. * flight * (1. - flight);
                 origin.y += SCALE * (1. - lift);
                 stride = Step::Tucked;
                 mood = Mood::Happy;
@@ -425,14 +430,38 @@ fn draw_scene(
             Antic::Bump => {
                 stride = Step::Still;
                 facing_right = !facing_right;
-                origin.x += (active.elapsed * 30.0).sin();
+                origin.x += (active.elapsed * 22.).sin() * 4. * (1. - progress).powi(2);
                 mood = Mood::Surprised;
             }
-            Antic::Fire | Antic::SmokeFire => mood = Mood::Surprised,
-            Antic::Gallop => {
-                let beat = active.elapsed * 3.;
-                stride = Step::at(f64::from(beat / 2.));
-                lift = (3. * (beat * std::f32::consts::TAU).sin().max(0.)).round();
+            Antic::SmokeFire if active.elapsed >= Antic::ROLL_START => {
+                if !night {
+                    draw_shadow(painter, ground, facing_right, 0.);
+                }
+                wildlife::roll(
+                    painter,
+                    ground,
+                    facing_right,
+                    active.elapsed - Antic::ROLL_START,
+                    palette,
+                );
+                return;
+            }
+            Antic::SmokeFire if active.elapsed < Antic::SPARK => {
+                stride = Step::Still;
+                mood = Mood::Surprised;
+            }
+            Antic::Gallop | Antic::SmokeFire => {
+                let elapsed = if active.kind == Antic::SmokeFire {
+                    mood = Mood::Surprised;
+                    active.elapsed - Antic::SPARK
+                } else {
+                    active.elapsed
+                };
+                hoof_dust(painter, ground, facing_right, elapsed);
+                let frame =
+                    ((elapsed / FRAME_INTERVAL.as_secs_f32()).round() as usize) % GALLOP.len();
+                stride = Step::Gallop(frame);
+                lift = GALLOP[frame].0;
                 origin.y -= lift * SCALE;
             }
             Antic::Swim => {
@@ -443,9 +472,14 @@ fn draw_scene(
                 wildlife::wallow(painter, ground, facing_right, active, palette);
                 return;
             }
-            Antic::Splash => stride = Step::Tucked,
+            Antic::Splash => {
+                stride = Step::Tucked;
+                origin.y += (active.elapsed * 9.).sin().round();
+                mood = Mood::Happy;
+            }
             Antic::Shake => {
-                origin.x += (active.elapsed * 26.).sin() * 3.;
+                origin.x +=
+                    (active.elapsed * 21.).sin() * 4. * (progress * std::f32::consts::PI).sin();
                 mood = Mood::Happy;
             }
             Antic::Smoke | Antic::Poop => stride = Step::Still,
@@ -459,8 +493,14 @@ fn draw_scene(
             }
         }
     }
+    // A slight rise as weight transfers onto a planted pair of feet.
+    if walking && playing.is_none() && matches!(stride, Step::LiftFront | Step::LiftBack) {
+        origin.y -= 1.;
+    }
     origin = origin.round();
-    draw_shadow(painter, ground, facing_right, lift);
+    if !night {
+        draw_shadow(painter, ground, facing_right, lift);
+    }
     if mouth == Mouth::Closed {
         draw_hippo(painter, origin, facing_right, stride, mood, palette);
     } else {
@@ -471,9 +511,37 @@ fn draw_scene(
     }
 }
 
+fn hoof_dust(painter: &egui::Painter, ground: Pos2, facing_right: bool, elapsed: f32) {
+    // Ground the dust at push-off, behind the raised sprite.
+    let cycle = FRAME_INTERVAL.as_secs_f32() * GALLOP.len() as f32;
+    let beat = (elapsed / cycle).rem_euclid(1.);
+    for i in 0..5 {
+        let age = (beat - i as f32 * 0.045) / 0.75;
+        if !(0.0..1.).contains(&age) {
+            continue;
+        }
+        let dx = 8. - age * (12. + i as f32 * 2.);
+        let x = if facing_right {
+            dx
+        } else {
+            SPRITE_WIDTH - dx - 2.
+        };
+        let y = 24. - 4. * age * (1. - age) * (2. + (i % 3) as f32);
+        painter.rect_filled(
+            Rect::from_min_size(
+                ground + Vec2::new(x.round(), y.round()) * SCALE,
+                Vec2::new(if age < 0.5 { 4. } else { 2. }, 2.),
+            ),
+            0.,
+            Color32::from_rgb(185, 154, 111).gamma_multiply(0.85 * (1. - age)),
+        );
+    }
+}
+
 fn yawn_opening(progress: f32) -> u8 {
     let open = (progress / 0.32).min((1.0 - progress) / 0.30);
-    (open.clamp(0.0, 1.0) * 9.0).round() as u8
+    let t = open.clamp(0., 1.);
+    (t * t * (3. - 2. * t) * 9.).round() as u8
 }
 
 fn grazing_opening(elapsed: f32) -> Option<u8> {
@@ -503,47 +571,59 @@ fn draw_props(
             colour,
         );
     };
-    let beat = (active.elapsed * 10.0) as u32;
+    let time = active.elapsed;
     match active.kind {
         Antic::Jump | Antic::Yawn | Antic::Swim | Antic::Wallow => {}
-        Antic::Splash | Antic::Shake | Antic::Gallop => {
-            let running = active.kind == Antic::Gallop;
+        Antic::Gallop => {}
+        Antic::Splash | Antic::Shake => {
             let shaking = active.kind == Antic::Shake;
-            for i in 0..8 {
-                let t = (active.elapsed * 1.8 + i as f32 / 8.).fract();
-                let dx = if running || i % 2 == 0 { -1. } else { 1. };
-                let x = if running {
-                    7.
-                } else if shaking {
-                    18.
-                } else {
-                    30.
-                };
-                let y = if shaking { 10. } else { 24. };
-                let arc = if running {
-                    4.
-                } else if shaking {
-                    8.
-                } else {
-                    15.
-                };
+            let water = Color32::from_rgb(145, 221, 239);
+            // Each splash starts at the forefeet. A shake sheds droplets
+            // from the shoulders, with shorter arcs as the hippo dries.
+            for i in 0..10 {
+                let spread = (i / 2) as f32 / 4.;
+                let period = if shaking { 0.48 } else { 0.78 };
+                let age = (time - spread * 0.16) / period;
+                if age < 0. || age.floor() >= 3. {
+                    continue;
+                }
+                let t = age.fract();
+                let side = if i % 2 == 0 { -1. } else { 1. };
+                let x = if shaking { 18. + side * 8. } else { 29. };
+                let source = if shaking { 10. } else { 24. };
+                let height = if shaking { 8. - age.floor() * 2. } else { 14. };
+                let dx = side * t * (10. + 14. * spread);
+                let y = source + (24. - source) * t * t
+                    - height * (1. - 0.45 * spread) * 4. * t * (1. - t);
+                let fade = ((1. - t) * 4.).min(1.);
                 pixel(
-                    (x + dx * t * 18.).round(),
-                    (y - arc * 4. * t * (1. - t)).round(),
-                    2.,
+                    (x + dx).round(),
+                    y.round(),
                     1.,
-                    if running {
-                        Color32::from_rgb(176, 144, 103)
-                    } else {
-                        Color32::from_rgb(139, 222, 238)
-                    },
+                    if t < 0.3 { 2. } else { 1. },
+                    water.gamma_multiply(fade),
                 );
+                if t > 0.85 {
+                    pixel(
+                        (x + dx).round() - 1.,
+                        24.,
+                        3.,
+                        1.,
+                        water.gamma_multiply(fade),
+                    );
+                }
             }
         }
         Antic::Graze => {
             for x in [31.0, 34.0, 37.0] {
                 pixel(x, 21.0, 1.0, 3.0, GRASS);
-                pixel(x - 1.0, 20.0, 1.0, 1.0, GRASS);
+                pixel(
+                    x - 1.0 + (time * 5. + x).sin().round(),
+                    20.0,
+                    1.0,
+                    1.0,
+                    GRASS,
+                );
             }
             let bite_height =
                 grazing_opening(active.elapsed).map_or(15.0, |jaw| 14.0 + f32::from(jaw));
@@ -554,8 +634,16 @@ fn draw_props(
             pixel(34.0, 15.0, 4.0, 1.0, Color32::from_gray(224));
             pixel(38.0, 15.0, 1.0, 1.0, Color32::from_rgb(236, 111, 57));
             for index in 0..3 {
-                let rise = ((beat + index * 3) % 10) as f32;
-                pixel(36.0 - index as f32, 12.0 - rise, 2.0, 2.0, palette.muted);
+                let phase = (time * 0.8 + index as f32 / 3.).fract();
+                let drift = (phase * 7. + 2. * (time * 4. + phase * 5.).sin()).round();
+                let size = 1. + (phase * 2.).round();
+                pixel(
+                    38. - drift,
+                    13. - (phase * 16.).round(),
+                    size,
+                    size,
+                    palette.muted.gamma_multiply(1. - phase),
+                );
             }
         }
         Antic::Bump => {
@@ -565,44 +653,32 @@ fn draw_props(
                 Color32::from_rgb(223, 129, 190),
             ];
             for (index, colour) in colours.into_iter().enumerate() {
-                let x = 12.0 + ((beat + index as u32 * 7) % 16) as f32;
-                pixel(x, if index % 2 == 0 { 0.0 } else { -3.0 }, 2.0, 1.0, colour);
-                pixel(
-                    x + 1.0,
-                    if index % 2 == 0 { -1.0 } else { -4.0 },
-                    1.0,
-                    3.0,
-                    colour,
-                );
+                let angle = time * 7. + index as f32 * std::f32::consts::TAU / 3.;
+                let x = 20. + (angle.cos() * 9.).round();
+                let y = -2. + (angle.sin() * 2.).round();
+                pixel(x - 1., y, 3., 1., colour);
+                pixel(x, y - 1., 1., 3., colour);
             }
         }
-        Antic::Fire | Antic::SmokeFire => {
-            for index in 0..5 {
-                let height = 5.0 + ((beat + index * 2) % 6) as f32;
-                let x = 5.0 + index as f32 * 4.0;
-                pixel(
-                    x,
-                    12.0 - height,
-                    3.0,
-                    height,
-                    Color32::from_rgb(241, 114, 39),
-                );
-                pixel(
-                    x + 1.0,
-                    12.0 - height / 2.0,
-                    1.0,
-                    height / 2.0,
-                    Color32::from_rgb(255, 219, 87),
-                );
+        Antic::SmokeFire => {
+            // A spark blows back from the cigarette before the flames catch.
+            if time <= Antic::SPARK {
+                let t = time / Antic::SPARK;
+                let x = (38. - 24. * t).round();
+                let y = (15. - 10. * t - 64. * t * (1. - t)).round();
+                pixel(x, y, 2., 2., Color32::from_rgb(239, 87, 36));
+                pixel(x, y, 1., 1., Color32::from_rgb(255, 224, 95));
+                return;
             }
+            flames(pixel, time, ((time - Antic::SPARK) * 5.).clamp(0., 1.));
         }
         Antic::Poop => {
             for index in 0..5 {
                 let t = (active.progress() * 1.7 - index as f32 * 0.12).clamp(0.0, 1.0);
                 if t > 0.0 && t < 1.0 {
                     pixel(
-                        -2.0 - 17.0 * t,
-                        15.0 - 18.0 * t * (1.0 - t) + 8.0 * t,
+                        (-2. - (14. + index as f32) * t).round(),
+                        (15. - 26. * t * (1. - t) + 8. * t).round(),
                         2.0,
                         2.0,
                         Color32::from_rgb(133, 91, 59),
@@ -610,6 +686,64 @@ fn draw_props(
                 }
             }
         }
+    }
+}
+
+fn flames(mut pixel: impl FnMut(f32, f32, f32, f32, Color32), time: f32, heat: f32) {
+    let gold = Color32::from_rgb(255, 181, 40);
+    // Round the lobes above the back. The shoulder and rump sit
+    // one pixel lower than the centre of the sprite.
+    let tongues = [(8., 7., 3.6, 0.), (14., 12., 5.1, 2.1), (19., 8., 3.5, 4.5)];
+    for (inset, colour) in [
+        (0., Color32::from_rgb(203, 58, 37)),
+        (1., Color32::from_rgb(255, 103, 22)),
+        (2., gold),
+        (3., Color32::from_rgb(255, 242, 153)),
+    ] {
+        for (x, size, width, phase) in tongues {
+            let wave = time * 9. + phase;
+            let height = heat * (size + 1.5 * wave.sin() + 0.7 * (wave * 1.7).cos()) - inset * 2.;
+            let centre = 14. + (x - 14.) * heat;
+            for row in 0..height.ceil() as i32 {
+                let t = row as f32 / height;
+                let drift = row as f32 * (0.26 + 0.16 * (wave - t * 5.).sin());
+                let radius = (width - inset * 0.8) * heat * (1. - t * t).sqrt() * (1. - 0.48 * t);
+                let left = (centre - drift - radius).round();
+                let right = (centre - drift + radius).round().max(left + 1.);
+                let y = 7. - row as f32;
+                if row == 0 {
+                    for (lo, hi) in [(6., 9.), (19., 22.)] {
+                        let start = left.max(lo);
+                        let end = right.min(hi);
+                        if end > start {
+                            pixel(start, y, end - start, 1., colour);
+                        }
+                    }
+                } else {
+                    pixel(left, y, right - left, 1., colour);
+                }
+            }
+        }
+    }
+    // Wrap the bright rim around the two lower steps of the back.
+    for (x, y, width) in [
+        (5., 8., 2.),
+        (7., 7., 3.),
+        (10., 6., 8.),
+        (18., 7., 3.),
+        (21., 8., 1.),
+    ] {
+        pixel(x, y, width, 1., gold.gamma_multiply(heat * 0.68));
+    }
+    // Warm reflected light falls away down the flank.
+    let glow = heat * (0.56 + 0.10 * (time * 11.).sin());
+    for (x, y, width, amount) in [
+        (10., 7., 8., 1.),
+        (7., 8., 14., 0.78),
+        (6., 9., 15., 0.5),
+        (8., 10., 11., 0.25),
+    ] {
+        pixel(x, y, width, 1., gold.gamma_multiply(glow * amount));
     }
 }
 
@@ -622,6 +756,38 @@ enum Step {
     LiftFront,
     Gathered,
     LiftBack,
+    Gallop(usize),
+}
+
+// One pose per 100 ms. Body rise, then (reach, lift) for the far hind,
+// near hind, far fore and near fore feet, in sprite pixels.
+const GALLOP: [(f32, [(i8, i8); 4]); 6] = [
+    (0., [(-2, 0), (-1, 0), (-2, 2), (-1, 2)]),
+    (1., [(-3, 0), (-2, 1), (0, 2), (2, 1)]),
+    (2., [(-3, 1), (-1, 2), (2, 1), (4, 0)]),
+    (1., [(-1, 2), (2, 2), (1, 0), (3, 0)]),
+    (0., [(2, 1), (3, 1), (-1, 0), (1, 0)]),
+    (0., [(1, 0), (2, 0), (-3, 1), (-2, 1)]),
+];
+
+// Keep each hip and shoulder fixed while the lower leg swings.
+fn running_leg(
+    pixel: &mut impl FnMut(f32, f32, f32, f32, Color32),
+    x: f32,
+    top: i32,
+    foot: (i8, i8),
+    fill: Color32,
+) {
+    let (reach, lift) = foot;
+    let sole = 24 - i32::from(lift);
+    for row in top..=sole {
+        let travel = (row - top) as f32 / (sole - top) as f32;
+        let left = x + (f32::from(reach) * travel).round();
+        pixel(left, row as f32, 4., 1., HIPPO_OUTLINE);
+        if row < sole {
+            pixel(left + 1., row as f32, 2., 1., fill);
+        }
+    }
 }
 
 impl Step {
@@ -699,12 +865,30 @@ fn draw_scaled(
             colour,
         );
     };
+    let blink = matches!(mood, Mood::Content | Mood::Curious)
+        && stride != Step::Frozen
+        && painter.ctx().input(|input| {
+            let t = input.time.rem_euclid(9.0);
+            (3.1..3.28).contains(&t) || (7.7..7.86).contains(&t) || (8.0..8.16).contains(&t)
+        });
+    hippo_pixels(pixel, stride, mood, palette, mouth, blink);
+}
+
+fn hippo_pixels(
+    mut pixel: impl FnMut(f32, f32, f32, f32, Color32),
+    stride: Step,
+    mood: Mood,
+    palette: crate::theme::Palette,
+    mouth: Mouth,
+    blink: bool,
+) {
     let shade = Color32::from_rgb(126, 133, 160);
     let pink = Color32::from_rgb(207, 147, 163);
     // Each passing pose lifts a diagonal pair while the other two feet
     // stay planted. A one-pixel tail flick follows the rear leg.
     let (swing, front_lift, back_lift) = match stride {
         Step::Still | Step::Frozen => (0.0, 0.0, 0.0),
+        Step::Gallop(frame) => (0., 0., f32::from(GALLOP[frame].1[1].1).min(1.)),
         Step::Tucked => (0.0, 1.0, 1.0),
         Step::Extended => (-1.0, 0.0, 0.0),
         Step::LiftFront => (0.0, 1.0, 0.0),
@@ -714,9 +898,15 @@ fn draw_scaled(
 
     // The far legs go behind the silhouette, so the belly naturally hides
     // their upper ends. The near pair is painted over the belly below.
-    for (x, lift) in [(4.0 + swing, front_lift), (21.0 - swing, back_lift)] {
-        pixel(x, 17.0, 4.0, 7.0 - lift, HIPPO_OUTLINE);
-        pixel(x + 1.0, 17.0, 2.0, 6.0 - lift, HIPPO_BODY);
+    if let Step::Gallop(frame) = stride {
+        let feet = GALLOP[frame].1;
+        running_leg(&mut pixel, 4., 17, feet[0], shade);
+        running_leg(&mut pixel, 21., 17, feet[2], shade);
+    } else {
+        for (x, lift) in [(4.0 + swing, front_lift), (21.0 - swing, back_lift)] {
+            pixel(x, 17.0, 4.0, 7.0 - lift, HIPPO_OUTLINE);
+            pixel(x + 1.0, 17.0, 2.0, 6.0 - lift, HIPPO_BODY);
+        }
     }
     // A short, fine tail hangs from the rump and flicks on the back step.
     pixel(3., 10., 2., 1., HIPPO_OUTLINE);
@@ -756,16 +946,23 @@ fn draw_scaled(
     pixel(24., 5., 2., 1., HIPPO_BODY);
     pixel(25., 6., 1., 1., Color32::from_rgb(167, 141, 152));
 
-    for (x, joint, sides, lift) in [
-        (9.0 + swing, 18.0, 21.0, back_lift),
-        (26.0 - swing, 17.0, 20.0, front_lift),
-    ] {
-        // Start the outline below the joint. Extend the uninterrupted fill
-        // upwards through the belly contour so there's no crosswise seam.
-        pixel(x, sides, 4.0, 25.0 - sides - lift, HIPPO_OUTLINE);
-        pixel(x + 1.0, joint, 2.0, 24.0 - joint - lift, HIPPO_BODY);
+    if let Step::Gallop(frame) = stride {
+        let feet = GALLOP[frame].1;
+        running_leg(&mut pixel, 9., 19, feet[1], HIPPO_BODY);
+        running_leg(&mut pixel, 26., 18, feet[3], HIPPO_BODY);
+        pixel(10., 18., 2., 2., HIPPO_BODY);
+        pixel(27., 17., 2., 2., HIPPO_BODY);
+    } else {
+        for (x, joint, sides, lift) in [
+            (9.0 + swing, 18.0, 21.0, back_lift),
+            (26.0 - swing, 17.0, 20.0, front_lift),
+        ] {
+            // Start the outline below the joint. Extend the uninterrupted fill
+            // upwards through the belly contour so there's no crosswise seam.
+            pixel(x, sides, 4.0, 25.0 - sides - lift, HIPPO_OUTLINE);
+            pixel(x + 1.0, joint, 2.0, 24.0 - joint - lift, HIPPO_BODY);
+        }
     }
-
     // Continue the outside of the near foreleg up to the muzzle, without
     // drawing a horizontal seam through the shoulder.
     pixel(29.0 - swing, 17.0, 1.0, 3.0, HIPPO_OUTLINE);
@@ -829,11 +1026,6 @@ fn draw_scaled(
             }
         }
         Mood::Content | Mood::Curious => {
-            let blink = stride != Step::Frozen
-                && painter.ctx().input(|input| {
-                    let t = input.time.rem_euclid(9.0);
-                    (3.1..3.28).contains(&t) || (7.7..7.86).contains(&t) || (8.0..8.16).contains(&t)
-                });
             if blink {
                 pixel(26.0, 8.0, 3.0, 1.0, HIPPO_OUTLINE);
             } else {
@@ -1209,36 +1401,45 @@ mod tests {
     #[test]
     fn jump_lifts_feet_and_keeps_shadow_on_the_bank() {
         let ctx = egui::Context::default();
-        for right in [false, true] {
-            for (progress, lift) in [(0., 0.), (0.5, 8.), (0.99, 0.)] {
-                let out = ctx.run_ui(Default::default(), |ui| {
-                    draw_scene(
-                        ui.painter(),
-                        Pos2::ZERO,
-                        right,
-                        true,
-                        Mood::Content,
-                        Some(Playing {
-                            kind: Antic::Jump,
-                            elapsed: progress * Antic::Jump.duration(),
-                        }),
-                        (crate::theme::Palette::new(true), true),
-                    );
-                });
-                let mut foot = 0_f32;
-                let mut shadow = 0_f32;
-                for shape in &out.shapes {
-                    if let egui::Shape::Rect(r) = &shape.shape {
-                        if r.fill == HIPPO_OUTLINE {
-                            foot = foot.max(r.rect.bottom());
-                        } else if r.fill.a() < 255 && r.rect.top() == 24. * SCALE {
-                            shadow = r.rect.width();
+        for night in [false, true] {
+            for right in [false, true] {
+                for (progress, lift) in [(0., 0.), (0.5, 8.), (0.99, 0.)] {
+                    let out = ctx.run_ui(Default::default(), |ui| {
+                        draw_scene(
+                            ui.painter(),
+                            Pos2::ZERO,
+                            right,
+                            true,
+                            Mood::Content,
+                            Some(Playing {
+                                kind: Antic::Jump,
+                                elapsed: progress * Antic::Jump.duration(),
+                            }),
+                            (crate::theme::Palette::new(true), night),
+                        );
+                    });
+                    let mut foot = 0_f32;
+                    let mut shadow = 0_f32;
+                    for shape in &out.shapes {
+                        if let egui::Shape::Rect(r) = &shape.shape {
+                            if r.fill == HIPPO_OUTLINE {
+                                foot = foot.max(r.rect.bottom());
+                            } else if r.fill.a() < 255 && r.rect.top() == 24. * SCALE {
+                                shadow = r.rect.width();
+                            }
                         }
                     }
+                    out.drop_without_applying_deltas();
+                    assert_eq!(foot, (25. - lift) * SCALE);
+                    assert_eq!(
+                        shadow,
+                        if night {
+                            0.
+                        } else {
+                            (30. - lift * 1.5) * SCALE
+                        }
+                    );
                 }
-                out.drop_without_applying_deltas();
-                assert_eq!(foot, (25. - lift) * SCALE);
-                assert_eq!(shadow, (30. - lift * 1.5) * SCALE);
             }
         }
     }
@@ -1276,6 +1477,54 @@ mod tests {
             assert!(output.shapes.iter().any(|s| matches!(&s.shape,
                 egui::epaint::Shape::Rect(r) if r.fill == HIPPO_OUTLINE && r.rect.contains(eye) && r.rect.width() == width * SCALE)));
             output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn both_gallops_cycle_through_six_distinct_footprints() {
+        let ctx = egui::Context::default();
+        for right in [true, false] {
+            for kind in [Antic::Gallop, Antic::SmokeFire] {
+                let mut poses = Vec::new();
+                for n in 0..=6 {
+                    let elapsed = n as f32 * 0.1
+                        + if kind == Antic::SmokeFire {
+                            Antic::SPARK
+                        } else {
+                            0.
+                        };
+                    let output = ctx.run_ui(Default::default(), |ui| {
+                        draw_scene(
+                            ui.painter(),
+                            Pos2::new(40., 20.),
+                            right,
+                            false,
+                            Mood::Content,
+                            Some(Playing { kind, elapsed }),
+                            (crate::theme::Palette::new(true), true),
+                        );
+                    });
+                    // Measure feet relative to the body, so a bouncing sprite
+                    // with stationary legs cannot pass this test.
+                    let mut feet = Vec::new();
+                    for shape in &output.shapes {
+                        if let egui::Shape::Rect(r) = &shape.shape {
+                            let y = (r.rect.top() - 20.) / SCALE + GALLOP[n % 6].0;
+                            if r.fill == HIPPO_OUTLINE && y >= 22. {
+                                feet.push((r.rect.left() as i32, y as i32));
+                            }
+                        }
+                    }
+                    assert!(!feet.is_empty());
+                    if n < 6 {
+                        assert!(!poses.contains(&feet));
+                        poses.push(feet);
+                    } else {
+                        assert_eq!(poses[0], feet);
+                    }
+                    output.drop_without_applying_deltas();
+                }
+            }
         }
     }
 
@@ -1456,7 +1705,6 @@ mod tests {
                     Antic::Gallop,
                     Antic::Wallow,
                     Antic::Splash,
-                    Antic::Fire,
                     Antic::SmokeFire,
                     Antic::Poop,
                 ] {
@@ -1518,7 +1766,7 @@ mod tests {
         draw(&mut runner, 1001.0, false, true).drop_without_applying_deltas();
         assert!(runner.antics.playing.is_none());
         runner.antics.playing = Some(Playing {
-            kind: Antic::Fire,
+            kind: Antic::SmokeFire,
             elapsed: 0.0,
         });
         runner.pause_for_display_sleep();

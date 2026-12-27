@@ -4,6 +4,7 @@ use eframe::egui::{
     emath::RectTransform, pos2, vec2,
 };
 
+use super::sun::Sky;
 use std::sync::Arc;
 
 pub(super) const HEIGHT: usize = 36;
@@ -84,6 +85,46 @@ struct Colours {
     reeds: [Color32; 8],
 }
 
+impl Colours {
+    fn mix(&self, other: &Self, t: f32) -> Self {
+        let blend = |a: Color32, b| a.lerp_to_gamma(b, t);
+        Self {
+            sky: std::array::from_fn(|i| blend(self.sky[i], other.sky[i])),
+            hill: blend(self.hill, other.hill),
+            shore: blend(self.shore, other.shore),
+            water: blend(self.water, other.water),
+            ripples: std::array::from_fn(|i| blend(self.ripples[i], other.ripples[i])),
+            glints: std::array::from_fn(|i| blend(self.glints[i], other.glints[i])),
+            turf: blend(self.turf, other.turf),
+            turf_light: blend(self.turf_light, other.turf_light),
+            soil: blend(self.soil, other.soil),
+            reeds: std::array::from_fn(|i| blend(self.reeds[i], other.reeds[i])),
+        }
+    }
+}
+
+const DUSK: Colours = Colours {
+    sky: [ink(0x795493), ink(0xff9857)],
+    hill: ink(0x645175),
+    shore: ink(0x976780),
+    water: ink(0x965e80),
+    ripples: [ink(0xc4798a), ink(0xe79987)],
+    glints: [ink(0xffda83), ink(0xffae61)],
+    turf: ink(0x686143),
+    turf_light: ink(0xc58a55),
+    soil: ink(0x524338),
+    reeds: [
+        ink(0x433a4a),
+        ink(0x63524c),
+        ink(0xb88258),
+        ink(0x976653),
+        ink(0x613544),
+        ink(0xcc6650),
+        ink(0xb96a59),
+        ink(0xffac68),
+    ],
+};
+
 const DAY: Colours = Colours {
     sky: [ink(0x58afe4), ink(0xa3d9ef)],
     hill: ink(0x75aa89),
@@ -131,9 +172,43 @@ const NIGHT: Colours = Colours {
 struct Scene {
     width: usize,
     dark: bool,
+    light: i32,
+    top: usize,
+    phase: u16,
+    moon: i8,
 }
 
 impl Scene {
+    fn new(width: usize, sky: Sky) -> Self {
+        let Sky {
+            dark,
+            progress: t,
+            moon,
+        } = sky;
+        let light = (width as f32 * (0.1 + 0.8 * t)).round() as i32;
+        let rise = if dark { 3. } else { 7. };
+        let top = (1. + rise * (2. * t - 1.).powi(2)).round() as usize;
+        Self {
+            width,
+            dark,
+            light,
+            top,
+            moon: if dark { moon } else { 100 },
+            phase: (t * 720.).round() as u16,
+        }
+    }
+    #[cfg(test)]
+    fn sample(width: usize, dark: bool) -> Self {
+        Self::new(
+            width,
+            Sky {
+                dark,
+                moon: -50,
+                progress: if dark { 0.725 } else { 0.775 },
+            },
+        )
+    }
+
     // Landscape in the top 36 rows; below it, a transparent strip for the two stands.
     fn atlas_size(self) -> [usize; 2] {
         [
@@ -142,8 +217,49 @@ impl Scene {
         ]
     }
 
+    fn colours(self) -> Colours {
+        // Both arcs share the same colours at each horizon.
+        let dawn = (self.phase < 360) != self.dark;
+        let edge = if dawn {
+            Colours {
+                sky: [ink(0x788ac8), ink(0xffc399)],
+                water: ink(0x807eaa),
+                ripples: [ink(0xb69abd), ink(0xdba6ba)],
+                glints: [ink(0xffecbc), ink(0xffc19c)],
+                ..DUSK.mix(&DAY, 0.22)
+            }
+        } else {
+            DUSK
+        };
+        let distance = f32::from(self.phase.min(720 - self.phase)) / 720.;
+        if self.dark {
+            let twilight = Colours {
+                sky: [ink(0x292859), ink(0x93669a)],
+                ..NIGHT.mix(&edge, 0.26)
+            };
+            let mut c = if distance < 0.06 {
+                edge.mix(&twilight, distance / 0.06)
+            } else {
+                twilight.mix(&NIGHT, ((distance - 0.06) / 0.22).min(1.))
+            };
+            let light = f32::from(self.moon.unsigned_abs()) / 100.;
+            c.glints = c.glints.map(|g| c.water.lerp_to_gamma(g, light.sqrt()));
+            c
+        } else {
+            let golden = Colours {
+                sky: [ink(0x6eafe0), ink(0xffdc97)],
+                ..DAY.mix(&edge, 0.38)
+            };
+            if distance < 0.09 {
+                edge.mix(&golden, distance / 0.09)
+            } else {
+                golden.mix(&DAY, ((distance - 0.09) / 0.22).min(1.))
+            }
+        }
+    }
+
     fn pixels(self) -> ColorImage {
-        let c = if self.dark { &NIGHT } else { &DAY };
+        let c = self.colours();
         let mut atlas = ColorImage::filled(self.atlas_size(), Color32::TRANSPARENT);
         let pitch = atlas.width();
         let w = self.width as i32;
@@ -162,8 +278,57 @@ impl Scene {
                 _ => c.soil,
             };
             span(0, y, w, colour);
+            // After sunset and before dawn the warm glow is opposite the moon.
+            let twilight = 1. - f32::from(self.phase.min(720 - self.phase)) / 60.;
+            if self.dark && twilight > 0. && (y < 20 || (21..29).contains(&y)) {
+                let horizon = if self.phase < 360 { w - w / 10 } else { w / 10 };
+                let (radius, dy, amount) = if y < 20 {
+                    (76, (y as f32 - 11.) / 16., 0.74)
+                } else {
+                    (19, 0., 0.24)
+                };
+                for dx in -radius..=radius {
+                    let fade = (1. - (dx as f32 / radius as f32).powi(2) - dy * dy).max(0.);
+                    span(
+                        horizon + dx,
+                        y,
+                        1,
+                        colour.lerp_to_gamma(ink(0xffdd87), amount * twilight * fade * fade),
+                    );
+                }
+            }
+            // A local glow above the ridge and a narrower path across the river.
+            if y < 20 || (21..29).contains(&y) {
+                let low = (self.top - 1) as f32 / 7.;
+                let (radius, tint, strength) = if y >= 21 {
+                    (19, c.glints[0], 0.24)
+                } else if self.dark {
+                    (
+                        23,
+                        ink(0x99caff),
+                        0.22 * f32::from(self.moon.unsigned_abs()) / 100.,
+                    )
+                } else {
+                    (28 + (low * 48.) as i32, ink(0xffdd87), 0.32 + low * 0.42)
+                };
+                let dy = if y < 20 {
+                    y as f32 - self.top as f32 - 3.
+                } else {
+                    0.
+                };
+                for dx in -radius..=radius {
+                    let fade =
+                        (1. - (dx as f32 / radius as f32).powi(2) - (dy / 16.).powi(2)).max(0.);
+                    span(
+                        self.light + dx,
+                        y,
+                        1,
+                        colour.lerp_to_gamma(tint, strength * fade * fade),
+                    );
+                }
+            }
         }
-        let light = (w as f32 * if self.dark { 0.68 } else { 0.72 }).round() as i32;
+        let light = self.light;
         if self.dark {
             for (at, y, bright) in [
                 (0.09, 3, false),
@@ -181,47 +346,30 @@ impl Scene {
                     span(x, y, 1, if bright { ink(0x97a9c5) } else { ink(0x667a99) });
                 }
             }
-            for (y, row) in [
-                "...##....",
-                "..##.....",
-                ".##......",
-                "###......",
-                "###......",
-                ".###....#",
-                ".####..##",
-                "..######.",
-                "....###..",
-            ]
-            .iter()
-            .enumerate()
-            {
-                for (x, pixel) in row.bytes().enumerate() {
-                    if pixel == b'#' {
-                        span(
-                            light - 4 + x as i32,
-                            2 + y,
-                            1,
-                            if y < 7 { ink(0xd3e4ef) } else { ink(0xacbfd8) },
-                        );
-                    }
-                }
+            // Each row is a chord of the disc. Scale its lit span so the
+            // terminator curves through crescents, quarters and gibbous phases.
+            for (y, width) in [5, 7, 9, 9, 9, 9, 9, 7, 5].into_iter().enumerate() {
+                let lit = (width * i32::from(self.moon.unsigned_abs()) + 50) / 100;
+                let start = light - width / 2 + if self.moon > 0 { width - lit } else { 0 };
+                span(
+                    start,
+                    self.top + y,
+                    lit,
+                    if y < 7 { ink(0xd3e4ef) } else { ink(0xacbfd8) },
+                );
             }
         } else {
-            // Sparse, sunlit wisps leave the sun and the moving reeds clear.
-            for (at, y, len) in [(0.22, 6, 18), (0.51, 9, 11), (0.86, 4, 14)] {
-                let x = (w as f32 * at).round() as i32;
-                if x > 30 && x + len < w - 28 && (light - x).abs() > len + 7 {
-                    span(x + 3, y - 1, len / 3, ink(0xbce4f2));
-                    span(x, y, len, ink(0xcde9f1));
-                    span(x + len + 2, y, 2, ink(0xbce4f2));
-                }
-            }
             for (y, len) in [3, 5, 7, 7, 7, 5, 3].into_iter().enumerate() {
                 span(
                     light - len / 2,
-                    3 + y,
+                    self.top + y,
                     len,
-                    if y < 5 { ink(0xffdf87) } else { ink(0xf4c46a) },
+                    if y < 5 {
+                        ink(0xffdf87)
+                    } else {
+                        ink(0xf4c46a)
+                            .lerp_to_gamma(ink(0xff8559), (self.top as f32 - 3.).max(0.) / 5.)
+                    },
                 );
             }
         }
@@ -247,7 +395,9 @@ impl Scene {
             span(x + 13, 26 - phase, 4, c.ripples[1]);
         }
         for (x, y, len) in [(-2, 21, 4), (-4, 23, 7), (2, 25, 3), (-5, 27, 5)] {
-            span(light + x, y, len, c.glints[usize::from(y >= 24)]);
+            if self.moon != 0 {
+                span(light + x, y, len, c.glints[usize::from(y >= 24)]);
+            }
         }
         for x in (12..w).step_by(31) {
             span(x, 32, 3, c.turf_light);
@@ -312,12 +462,12 @@ impl Scene {
                     quad(source, source.translate(vec2(dx, 0.)));
                 }
             }
-            let light = (w * if self.dark { 0.68 } else { 0.72 }).round();
+            let light = self.light as f32;
             for (i, x) in (12..self.width - 16).step_by(37).enumerate() {
                 let t = x as f32 / w;
                 let wind = lead * (1. - t) + lag * t;
                 let len = (wind.abs() * 1.5 - (i % 3) as f32).round().min(7.);
-                if len > 0. {
+                if len > 0. && self.moon != 0 {
                     let x = x as f32 + (wind * 2.).round();
                     let y = [26., 22., 28., 24.][i % 4];
                     quad(rect(light - 4., 23., len, 1.), rect(x, y, len, 1.));
@@ -363,7 +513,9 @@ fn falling_tiles(area: Rect, seconds: f32, mut emit: impl FnMut(Rect, Rect)) {
                 continue;
             }
             let progress = ((seconds - start) / 0.55).min(1.);
-            let distance = (HEIGHT as f32 * (1. - progress * progress)).round();
+            // Accelerate the falling pixels and soften the last few rows.
+            let travel = progress * progress * (2. - progress);
+            let distance = (HEIGHT as f32 * (1. - travel)).round();
             let tile = area.intersect(Rect::from_min_size(
                 pos2(x as f32, y as f32),
                 vec2(BLOCK as f32, BLOCK as f32),
@@ -396,14 +548,14 @@ fn reed_bands(height: usize, bend: f32, mut emit: impl FnMut(usize, usize, i32))
     emit(first, height - first, dx);
 }
 
-// Seconds of calm after a gust, length of its sway, strength. Variation never
+// Seconds of calm after a gust, length of its sway, signed strength. Variation never
 // consumes the hippo's own random sequence or advances while the app is hidden.
 const GUSTS: [(f32, f32, f32); 5] = [
     (16.8, 2.05, 1.0),
     (22.4, 1.87, 0.90),
-    (12.3, 2.22, 1.12),
+    (12.3, 2.22, -1.12),
     (23.8, 2.12, 0.98),
-    (14.7, 1.98, 1.05),
+    (14.7, 1.98, -1.05),
 ];
 const LAG: f32 = 0.24;
 
@@ -422,6 +574,14 @@ impl Default for Breeze {
 }
 
 impl Breeze {
+    // Only the driving stroke carries a spark. The return stroke is spring-back.
+    fn headwind(&self, facing_right: bool, dt: f32) -> (bool, bool) {
+        let (_, duration, strength) = GUSTS[self.cycle];
+        let pushing =
+            (0.22..duration * 0.62).contains(&self.time) && (strength < 0.) == facing_right;
+        (pushing, pushing && self.time - dt < 0.22)
+    }
+
     fn settle(&mut self) {
         if self.time >= 0.0 {
             self.time = -GUSTS[self.cycle].0;
@@ -450,12 +610,16 @@ impl Breeze {
             } else {
                 ((t - 0.62) / 0.38, -0.32)
             };
-            amplitude * (std::f32::consts::PI * fraction).sin().powi(2)
+            let pulse = (std::f32::consts::PI * fraction).sin().powi(2);
+            amplitude * pulse * (1. + 0.085 * (fraction * std::f32::consts::TAU * 2.).sin())
         };
-        [
-            3. * strength * sway(self.time),
-            4.2 * strength * sway(self.time - LAG),
-        ]
+        let lead = sway(self.time);
+        let lag = sway(self.time - LAG);
+        if strength > 0. {
+            [3. * strength * lead, 4.2 * strength * lag]
+        } else {
+            [3. * strength * lag, 4.2 * strength * lead]
+        }
     }
 }
 
@@ -500,18 +664,20 @@ impl CachedBank {
 }
 
 impl Riverbank {
+    pub(super) fn wind(&self) -> f32 {
+        let (_, duration, strength) = GUSTS[self.breeze.cycle];
+        let t = (self.breeze.time / (duration * 0.62)).clamp(0., 1.);
+        strength * (std::f32::consts::PI * t).sin().powi(2)
+    }
+    pub(super) fn headwind(&self, facing_right: bool, dt: f32) -> (bool, bool) {
+        self.breeze.headwind(facing_right, dt)
+    }
+
     pub(super) fn settle(&mut self) {
         self.breeze.settle();
         self.outgoing = None;
     }
-    pub(super) fn paint(
-        &mut self,
-        painter: &Painter,
-        lane: Rect,
-        dark: bool,
-        dt: f32,
-        motion: bool,
-    ) {
+    pub(super) fn paint(&mut self, painter: &Painter, lane: Rect, sky: Sky, dt: f32, motion: bool) {
         if !lane.is_finite() || !lane.is_positive() {
             return;
         }
@@ -520,12 +686,12 @@ impl Riverbank {
             return;
         }
         let width = ((lane.width() / PIXEL).round() as usize).clamp(1, limit);
-        let scene = Scene { width, dark };
+        let scene = Scene::new(width, sky);
         if self.cached.as_ref().is_some_and(|bank| bank.scene != scene) {
             self.outgoing = self
                 .cached
                 .take()
-                .filter(|old| motion && old.scene.width == width)
+                .filter(|old| motion && old.scene.width == width && old.scene.dark != scene.dark)
                 .map(|old| (old, 0.));
         }
         let bank = self
@@ -591,11 +757,96 @@ mod tests {
     }
 
     #[test]
+    fn lunar_disc_waxes_and_wanes_on_opposite_limbs() {
+        let disc = |moon| {
+            Scene::new(
+                320,
+                Sky {
+                    dark: true,
+                    progress: 0.5,
+                    moon,
+                },
+            )
+            .pixels()
+        };
+        let mut previous = 0;
+        for phase in [0, 15, 50, 85, 100] {
+            let right = disc(phase);
+            let left = disc(-phase);
+            let mut count = 0;
+            for y in 1..=9 {
+                let lit = |c| c == ink(0xd3e4ef) || c == ink(0xacbfd8);
+                for x in 156..=164 {
+                    assert_eq!(lit(right[(x, y)]), lit(left[(320 - x, y)]));
+                    count += usize::from(lit(right[(x, y)]));
+                }
+            }
+            if phase == 0 {
+                assert_eq!(count, 0);
+                assert_eq!(right[(160, 21)], NIGHT.water);
+            } else {
+                assert!(count > previous);
+            }
+            previous = count;
+        }
+    }
+
+    #[test]
+    fn sky_and_river_share_twilight_at_both_horizons() {
+        let at = |dark, progress| {
+            Scene::new(
+                320,
+                Sky {
+                    dark,
+                    progress,
+                    moon: 100,
+                },
+            )
+        };
+        for t in [0., 1.] {
+            let day = at(false, t).colours();
+            let night = at(true, 1. - t).colours();
+            assert_eq!(day.sky, night.sky);
+            assert_eq!(day.water, night.water);
+            assert_ne!(day.sky, DAY.sky);
+            assert_ne!(night.water, NIGHT.water);
+            let moon = at(true, t);
+            assert_eq!(
+                moon.pixels()[(moon.light as usize, 21)],
+                moon.colours().glints[0]
+            );
+        }
+        assert_ne!(at(false, 0.).colours().sky, at(false, 1.).colours().sky);
+    }
+
+    #[test]
+    fn sun_crosses_the_sky_with_its_reflection() {
+        let mut last = 0;
+        for t in [0., 0.25, 0.5, 0.75, 1.] {
+            let scene = Scene::new(
+                320,
+                Sky {
+                    dark: false,
+                    progress: t,
+                    moon: 100,
+                },
+            );
+            let x = scene.light as usize;
+            assert!(x > last);
+            last = x;
+            let image = raster(scene, [0.; 2]);
+            assert_eq!(image[(x, 21)], scene.colours().glints[0]);
+            assert_eq!(image[(x, scene.top)], ink(0xffdf87));
+            assert_eq!(scene.top == 1, t == 0.5);
+        }
+    }
+
+    #[test]
     fn pixel_fall_covers_every_tile_in_both_directions() {
         for width in [1, 95, 320, 737] {
             for dark in [true, false] {
-                let target = Scene { width, dark };
-                let before = raster(Scene { width, dark: !dark }, [0.; 2]);
+                let target = Scene::sample(width, dark);
+                let before = raster(Scene::sample(width, !dark), [0.; 2]);
                 let after = raster(target, [0.; 2]);
                 for time in [0., 1., FALL_SECONDS] {
                     let mut pixels = before.clone();
@@ -611,10 +862,20 @@ mod tests {
     fn pixel_fall_reuses_textures_and_is_cancelled_by_sleep_resize_or_reduced_motion() {
         let ctx = egui::Context::default();
         let mut bank = Riverbank::default();
-        let pass = |bank: &mut Riverbank, dark, width, motion| {
+        let pass = |bank: &mut Riverbank, dark: bool, width, motion| {
             let out = ctx.run_ui(Default::default(), |ui| {
                 let lane = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 72.));
-                bank.paint(ui.painter(), lane, dark, 0.1, motion);
+                bank.paint(
+                    ui.painter(),
+                    lane,
+                    Sky {
+                        dark,
+                        moon: -50,
+                        progress: if dark { 0.725 } else { 0.775 },
+                    },
+                    0.1,
+                    motion,
+                );
             });
             let uploaded = out
                 .textures_delta
@@ -639,17 +900,17 @@ mod tests {
     fn both_themes_keep_their_sky_reflections_and_planted_reed_roots() {
         for width in [160, 320, 736] {
             for dark in [false, true] {
-                let scene = Scene { width, dark };
-                let c = if dark { &NIGHT } else { &DAY };
+                let scene = Scene::sample(width, dark);
+                let c = scene.colours();
                 let light = (width as f32 * if dark { 0.68 } else { 0.72 }).round() as usize;
                 let rest = raster(scene, [0.; 2]);
                 assert!(rest.pixels.iter().all(|p| p.a() == 255));
                 assert_eq!(
-                    rest[(light - 1, if dark { 2 } else { 3 })],
+                    rest[(light - 1, scene.top)],
                     if dark { ink(0xd3e4ef) } else { ink(0xffdf87) }
                 );
                 if dark {
-                    assert_eq!(rest[(light + 2, 5)], rest[(light + 7, 5)], "open crescent");
+                    assert_ne!(rest[(light + 2, 5)], ink(0xd3e4ef), "unlit limb");
                     assert_eq!(
                         rest[((width as f32 * 0.09).round() as usize, 3)],
                         ink(0x667a99)
@@ -699,7 +960,7 @@ mod tests {
         }
         for width in [1, 25, 95, 96] {
             assert!(
-                raster(Scene { width, dark: true }, [3., 4.2])
+                raster(Scene::sample(width, true), [3., 4.2])
                     .pixels
                     .iter()
                     .all(|p| p.a() == 255)
@@ -710,7 +971,7 @@ mod tests {
     #[test]
     fn reflections_follow_the_gust_then_drift_back_without_moving_the_shore() {
         for dark in [false, true] {
-            let scene = Scene { width: 320, dark };
+            let scene = Scene::sample(320, dark);
             let calm = raster(scene, [0.; 2]);
             let leading = raster(scene, [3., 0.]);
             let recoil = raster(scene, [-3., -4.2]);
@@ -728,6 +989,37 @@ mod tests {
             assert_eq!(recoil[(light, 25)], calm[(light + 2, 25)]);
             for y in [20, 29] {
                 assert_eq!(calm[(light, y)], recoil[(light, y)]);
+            }
+        }
+    }
+
+    #[test]
+    fn spark_window_follows_visible_reeds_in_both_directions() {
+        for cycle in 0..GUSTS.len() {
+            for dt in [0.016, 0.1, 0.2] {
+                let mut wind = Breeze { cycle, time: 0. };
+                let mut chances = 0;
+                let mut flight = 0.;
+                while wind.time >= 0. {
+                    let bends = wind.advance(dt, true);
+                    for right in [false, true] {
+                        let (push, onset) = wind.headwind(right, dt);
+                        if onset {
+                            chances += 1;
+                            flight = crate::hippo_antics::Antic::SPARK;
+                        }
+                        if push && flight > 0. {
+                            assert!(bends.iter().any(|&b| if right {
+                                b <= -0.5
+                            } else {
+                                b >= 0.5
+                            }));
+                            flight -= dt;
+                        }
+                    }
+                }
+                assert_eq!(chances, 1);
+                assert!(flight <= 0.);
             }
         }
     }
@@ -764,7 +1056,17 @@ mod tests {
         let mut pass = |dark: bool, width: f32, y: f32, dt: f32, enabled: bool| {
             let output = ctx.run_ui(Default::default(), |ui| {
                 let lane = Rect::from_min_size(pos2(0., y), vec2(width, 72.));
-                bank.paint(ui.painter(), lane, dark, dt, enabled);
+                bank.paint(
+                    ui.painter(),
+                    lane,
+                    Sky {
+                        dark,
+                        moon: -50,
+                        progress: if dark { 0.725 } else { 0.775 },
+                    },
+                    dt,
+                    enabled,
+                );
             });
             let cached = bank.cached.as_ref().unwrap();
             let id = cached.texture.id();
@@ -802,16 +1104,10 @@ mod tests {
         std::fs::create_dir_all(".build/pixel-fall").unwrap();
         for n in 0..64 {
             let dark = n < 32;
-            let mut frame = raster(
-                Scene {
-                    width: 320,
-                    dark: !dark,
-                },
-                [0.; 2],
-            );
+            let mut frame = raster(Scene::sample(320, !dark), [0.; 2]);
             composite(
                 &mut frame,
-                Scene { width: 320, dark },
+                Scene::sample(320, dark),
                 [0.; 2],
                 Some((n % 32) as f32 / 10.),
             );
@@ -859,7 +1155,7 @@ mod tests {
         .enumerate()
         {
             let (bends, time) = motion.unwrap_or((bends, 2.));
-            let scene = raster(Scene { width: WIDTH, dark }, bends);
+            let scene = raster(Scene::sample(WIDTH, dark), bends);
             let ctx = egui::Context::default();
             let out = ctx.run_ui(Default::default(), |ui| {
                 super::super::wildlife::background(

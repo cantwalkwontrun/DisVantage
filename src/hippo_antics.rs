@@ -13,25 +13,28 @@ pub enum Antic {
     Swim,
     Splash,
     Shake,
-    Fire,
     SmokeFire,
     Poop,
 }
 
 impl Antic {
+    pub const SPARK: f32 = 0.6;
+    pub const ROLL_START: f32 = Self::SPARK + 5.4;
+    pub const ROLL_TIME: f32 = 1.2;
+
     pub fn duration(self) -> f32 {
         match self {
             Self::Jump => 0.9,
-            Self::Graze | Self::Fire => 4.0,
+            Self::Graze => 4.0,
             Self::Yawn => 2.8,
             Self::Bump => 1.0,
             Self::Smoke => 6.0,
             Self::Wallow => 4.5,
-            Self::Gallop => 2.4,
+            Self::Gallop => 3.6,
             Self::Swim => 9.,
             Self::Splash => 2.5,
             Self::Shake => 1.6,
-            Self::SmokeFire => 3.5,
+            Self::SmokeFire => Self::ROLL_START + Self::ROLL_TIME + 0.5,
             Self::Poop => 1.8,
         }
     }
@@ -88,23 +91,31 @@ impl Antics {
             7700..8400 => Some(Antic::Gallop),
             8400..9200 => Some(Antic::Swim),
             9200..9550 => Some(Antic::Splash),
-            9550..9850 => Some(Antic::Shake),
-            9850..9950 => Some(Antic::Fire),
+            9550..9950 => Some(Antic::Shake),
             _ => Some(Antic::Poop),
         }
     }
 
-    fn continuation(kind: Antic, roll: u64) -> Option<Antic> {
-        match kind {
-            Antic::Smoke if roll.is_multiple_of(100) => Some(Antic::SmokeFire),
-            _ => None,
+    // One chance when a headwind arrives, independent of the frame rate.
+    pub fn ember(&mut self, headwind: bool, onset: bool) {
+        let Some(active) = self.playing else { return };
+        if active.kind == Antic::SmokeFire && active.elapsed < Antic::SPARK && !headwind {
+            self.cancel();
+        } else if active.kind == Antic::Smoke
+            && active.elapsed >= 0.5
+            && headwind
+            && onset
+            && self.next().is_multiple_of(4)
+        {
+            self.playing = Some(Playing {
+                kind: Antic::SmokeFire,
+                elapsed: 0.,
+            });
         }
     }
 
     pub fn moving(&self) -> bool {
-        self.playing.is_none_or(|active| {
-            matches!(active.kind, Antic::Jump | Antic::Fire | Antic::SmokeFire)
-        })
+        self.playing.is_none_or(|active| active.kind == Antic::Jump)
     }
 
     pub fn cancel(&mut self) {
@@ -123,8 +134,7 @@ impl Antics {
             if active.elapsed < active.kind.duration() {
                 self.playing = Some(active);
             } else {
-                self.playing = Self::continuation(active.kind, self.next())
-                    .map(|kind| Playing { kind, elapsed: 0.0 });
+                self.playing = None;
                 self.until_next = 7.0 + (self.next() % 9000) as f32 / 1000.0;
             }
             return;
@@ -150,7 +160,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_antics_are_always_available_with_the_requested_relative_rarity() {
+    fn idle_choices_keep_their_relative_rarity_and_never_ignite_directly() {
         let count = |kind| {
             (0..10_000)
                 .filter(|roll| Antics::choose(*roll) == Some(kind))
@@ -169,16 +179,36 @@ mod tests {
         ] {
             assert!(count(kind) > 0);
         }
-        assert_eq!(count(Antic::Fire), 100);
+        assert_eq!(count(Antic::SmokeFire), 0);
         assert_eq!(count(Antic::Poop), 50);
-        assert_eq!(
-            (0..100)
-                .filter(|roll| Antics::continuation(Antic::Smoke, *roll) == Some(Antic::SmokeFire))
-                .count(),
-            1
-        );
-        assert_eq!(Antics::continuation(Antic::Smoke, 99), None);
-        assert_eq!(Antics::continuation(Antic::Wallow, 99), None);
+    }
+
+    #[test]
+    fn spark_requires_a_lucky_headwind_during_smoking() {
+        let mut caught = 0;
+        for seed in 1..=100 {
+            let mut antics = Antics {
+                rng: seed,
+                until_next: 1.,
+                playing: Some(Playing {
+                    kind: Antic::Smoke,
+                    elapsed: 1.,
+                }),
+            };
+            antics.ember(false, true);
+            antics.ember(true, false);
+            assert_eq!(antics.rng, seed);
+            antics.ember(true, true);
+            let after = antics.rng;
+            antics.ember(true, false);
+            assert_eq!(antics.rng, after);
+            if antics.playing.unwrap().kind == Antic::SmokeFire {
+                caught += 1;
+                antics.ember(false, false);
+                assert!(antics.playing.is_none());
+            }
+        }
+        assert_eq!(caught, 25);
     }
 
     #[test]
@@ -194,7 +224,6 @@ mod tests {
             Antic::Swim,
             Antic::Splash,
             Antic::Shake,
-            Antic::Fire,
             Antic::SmokeFire,
             Antic::Poop,
         ] {
@@ -224,7 +253,7 @@ mod tests {
         assert!(antics.playing.is_none());
         antics.playing = Some(Playing {
             kind: Antic::SmokeFire,
-            elapsed: 3.49,
+            elapsed: Antic::SmokeFire.duration() - 0.01,
         });
         antics.advance(0.1, true, false);
         assert!(antics.playing.is_none());
