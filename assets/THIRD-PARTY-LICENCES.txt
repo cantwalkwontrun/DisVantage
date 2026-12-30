@@ -51092,7 +51092,7 @@ Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
 
-========== zbus 5.19.0 (MIT) ==========
+========== zbus 5.19.2 (MIT) ==========
 --- LICENSE ---
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
@@ -51121,7 +51121,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-========== zbus_macros 5.19.0 (MIT) ==========
+========== zbus_macros 5.19.2 (MIT) ==========
 --- LICENSE ---
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
@@ -52609,7 +52609,7 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 
 
-========== zvariant 5.15.1 (MIT) ==========
+========== zvariant 5.15.2 (MIT) ==========
 --- LICENSE ---
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
 
@@ -52667,7 +52667,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-========== zvariant_utils 4.2.0 (MIT) ==========
+========== zvariant_utils 4.2.1 (MIT) ==========
 --- LICENSE ---
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

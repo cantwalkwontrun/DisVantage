@@ -1,12 +1,20 @@
 //! Stable DisVantage releases. Treat release notes as plain text.
 use eframe::egui::{self, Color32, RichText, vec2};
 use std::{
-    ffi::c_void,
-    ptr,
+    fs,
+    path::Path,
+    sync::mpsc,
     time::{Duration, Instant},
 };
-use windows_sys::{Win32::Networking::WinHttp::*, core::w};
 
+mod installation;
+mod transport;
+
+use installation::{InstallResult, install};
+pub use installation::{finish, ready_id, signal_ready};
+use transport::fetch;
+
+const MAX_ASSET_SIZE: usize = 64 * 1024 * 1024;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Debug)]
@@ -88,7 +96,7 @@ fn parse(bytes: &[u8], current: &str) -> Option<Option<Release>> {
         .find(|a| a["name"] == "DisVantage.exe" && a["state"] == "uploaded")?;
     let digest = asset["digest"].as_str()?.strip_prefix("sha256:")?;
     let size = usize::try_from(asset["size"].as_u64()?).ok()?;
-    if !(1..=64 * 1024 * 1024).contains(&size)
+    if !(1..=MAX_ASSET_SIZE).contains(&size)
         || digest.len() != 64
         || !digest.bytes().all(|c| c.is_ascii_hexdigit())
     {
@@ -100,384 +108,6 @@ fn parse(bytes: &[u8], current: &str) -> Option<Option<Release>> {
         tag: tag.into(),
         notes: notes(json["body"].as_str().unwrap_or("")),
     }))
-}
-
-struct Handle(*mut c_void);
-impl Handle {
-    fn new(raw: *mut c_void) -> Option<Self> {
-        if raw.is_null() { None } else { Some(Self(raw)) }
-    }
-}
-impl Drop for Handle {
-    fn drop(&mut self) {
-        unsafe {
-            WinHttpCloseHandle(self.0);
-        }
-    }
-}
-
-fn fetch(asset: Option<&Release>) -> Option<Vec<u8>> {
-    let (host, path, limit, seconds) = if let Some(r) = asset {
-        (
-            w!("github.com"),
-            format!(
-                "/cantwalkwontrun/DisVantage/releases/download/{}/DisVantage.exe",
-                r.tag
-            ),
-            r.size,
-            120,
-        )
-    } else {
-        (
-            w!("api.github.com"),
-            "/repos/cantwalkwontrun/DisVantage/releases/latest".into(),
-            512 * 1024,
-            20,
-        )
-    };
-    let path: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
-    let start = Instant::now();
-    // Synchronous WinHTTP handles stay on this worker and close in reverse order.
-    unsafe {
-        let session = Handle::new(WinHttpOpen(
-            w!("DisVantage"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            ptr::null(),
-            ptr::null(),
-            0,
-        ))?;
-        if WinHttpSetTimeouts(session.0, 5000, 5000, 5000, 5000) == 0 {
-            return None;
-        }
-        let connection = Handle::new(WinHttpConnect(session.0, host, 443, 0))?;
-        let request = Handle::new(WinHttpOpenRequest(
-            connection.0,
-            w!("GET"),
-            path.as_ptr(),
-            ptr::null(),
-            ptr::null(),
-            ptr::null(),
-            WINHTTP_FLAG_SECURE,
-        ))?;
-        let disabled = WINHTTP_DISABLE_AUTHENTICATION
-            | WINHTTP_DISABLE_COOKIES
-            | if asset.is_none() {
-                WINHTTP_DISABLE_REDIRECTS
-            } else {
-                0
-            };
-        if WinHttpSetOption(
-            request.0,
-            WINHTTP_OPTION_DISABLE_FEATURE,
-            (&raw const disabled).cast(),
-            4,
-        ) == 0
-            || WinHttpSendRequest(request.0, ptr::null(), 0, ptr::null(), 0, 0, 0) == 0
-            || WinHttpReceiveResponse(request.0, ptr::null_mut()) == 0
-        {
-            return None;
-        }
-        let mut status = 0u32;
-        let mut len = 4;
-        if WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            ptr::null(),
-            (&raw mut status).cast(),
-            &mut len,
-            ptr::null_mut(),
-        ) == 0
-            || status != 200
-        {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        let mut buffer = [0u8; 8192];
-        while start.elapsed() < Duration::from_secs(seconds) {
-            let mut read = 0;
-            if WinHttpReadData(
-                request.0,
-                buffer.as_mut_ptr().cast(),
-                buffer.len() as u32,
-                &mut read,
-            ) == 0
-            {
-                return None;
-            }
-            if read == 0 {
-                return Some(bytes);
-            }
-            if bytes.len() + read as usize > limit {
-                return None;
-            }
-            bytes.extend_from_slice(&buffer[..read as usize]);
-        }
-        None
-    }
-}
-use std::{
-    fs,
-    io::{self, Write},
-    path::Path,
-    process::Command,
-    sync::mpsc,
-};
-use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
-
-fn sha256(data: &[u8]) -> Option<String> {
-    let mut hash = [0u8; 32];
-    let count = u32::try_from(data.len()).ok()?;
-    // Windows 10+ supplies the SHA-256 pseudo-handle. No external hash utility.
-    if unsafe {
-        BCryptHash(
-            BCRYPT_SHA256_ALG_HANDLE,
-            ptr::null(),
-            0,
-            data.as_ptr(),
-            count,
-            hash.as_mut_ptr(),
-            32,
-        )
-    } != 0
-    {
-        return None;
-    }
-    Some(hash.iter().map(|b| format!("{b:02x}")).collect())
-}
-
-fn verified(data: &[u8], release: &Release) -> bool {
-    data.len() == release.size && sha256(data).as_ref() == Some(&release.digest)
-}
-
-type InstallResult = Result<(), &'static str>;
-const WRITE_ERROR: &str = "Could not prepare the update. Check folder permissions and free space.";
-const VERIFY_ERROR: &str = "The download failed verification. The existing app has been kept.";
-const RESTORED: &str = "Update failed. The previous executable was restored.";
-const RECOVER: &str =
-    "Could not restore automatically. Keep the verified .bak file in the app folder.";
-const READY_ARG: &str = "--update-ready=";
-
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*};
-
-fn event_name(id: &str) -> Vec<u16> {
-    format!("Local\\DisVantageReady-{id}")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect()
-}
-
-// Signal only after the helper has verified its inputs or the replacement
-// owns the instance lock and has completed its first UI pass.
-pub fn signal_ready(id: &str) {
-    unsafe {
-        let raw = OpenEventW(EVENT_MODIFY_STATE, 0, event_name(id).as_ptr());
-        if !raw.is_null() {
-            let event = OwnedHandle::from_raw_handle(raw);
-            SetEvent(event.as_raw_handle());
-        }
-    }
-}
-
-fn launch_ready(mut cmd: Command) -> io::Result<()> {
-    let id = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
-    let event = unsafe {
-        let raw = CreateEventW(ptr::null(), 1, 0, event_name(&id).as_ptr());
-        if raw.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        OwnedHandle::from_raw_handle(raw)
-    };
-    #[cfg(test)]
-    cmd.env("DV_FIXTURE_READY", &id);
-    #[cfg(not(test))]
-    cmd.arg(format!("{READY_ARG}{id}"));
-    let mut child = cmd.spawn()?;
-    let handles = [child.as_raw_handle(), event.as_raw_handle()];
-    let status = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 30000) };
-    if status == WAIT_OBJECT_0 + 1 {
-        #[cfg(test)]
-        assert_eq!(
-            unsafe { WaitForSingleObject(child.as_raw_handle(), 5000) },
-            WAIT_OBJECT_0
-        );
-        return Ok(());
-    }
-    if status != WAIT_OBJECT_0 {
-        // Only the uninitialised process started by this call may be stopped.
-        child.kill()?;
-        unsafe {
-            WaitForSingleObject(child.as_raw_handle(), 5000);
-        }
-    }
-    Err(io::Error::other("Update process did not confirm startup"))
-}
-
-pub fn ready_id(args: &[String]) -> Option<String> {
-    args.iter()
-        .find_map(|arg| arg.strip_prefix(READY_ARG))
-        .map(str::to_owned)
-}
-
-fn write_new(path: &Path, data: &[u8]) -> InstallResult {
-    let mut file = fs::File::create_new(path).map_err(|_| WRITE_ERROR)?;
-    let written = file.write_all(data).and_then(|_| file.sync_all());
-    drop(file);
-    if written.is_err() || !fs::read(path).is_ok_and(|bytes| bytes == data) {
-        let _ = fs::remove_file(path);
-        return Err(WRITE_ERROR);
-    }
-    Ok(())
-}
-
-fn with_verified_file<T>(
-    path: &Path,
-    expected: &[u8],
-    run: impl FnOnce() -> io::Result<T>,
-) -> io::Result<T> {
-    use std::io::Read;
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
-    let mut file = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ)
-        .open(path)?;
-    let mut data = Vec::new();
-    (&mut file)
-        .take(expected.len() as u64 + 1)
-        .read_to_end(&mut data)?;
-    if data != expected {
-        return Err(io::Error::other(VERIFY_ERROR));
-    }
-    run()
-}
-
-// Both renames replace an existing directory entry on the same volume.
-// The backup remains intact even if restoration fails.
-fn replace(
-    exe: &Path,
-    staged: &Path,
-    old: &[u8],
-    new: &[u8],
-    launch: impl FnOnce(&Path) -> io::Result<()>,
-) -> InstallResult {
-    if !fs::read(exe).is_ok_and(|d| d == old) || !fs::read(staged).is_ok_and(|d| d == new) {
-        return Err(VERIFY_ERROR);
-    }
-    fs::rename(staged, exe).map_err(|_| WRITE_ERROR)?;
-    if with_verified_file(exe, new, || launch(exe)).is_ok() {
-        return Ok(());
-    }
-    crate::store::atomic_write(exe, old).map_err(|_| RECOVER)?;
-    if !fs::read(exe).is_ok_and(|data| data == old) {
-        return Err(RECOVER);
-    }
-    Err(RESTORED)
-}
-
-fn restart(exe: &Path, tray: bool) -> Command {
-    let mut cmd = Command::new(exe);
-    cmd.arg("--after-update");
-    if tray {
-        cmd.arg("--return-to-tray");
-    }
-    cmd
-}
-
-fn install(release: &Release, tray: bool) -> InstallResult {
-    let exe = std::env::current_exe().map_err(|_| WRITE_ERROR)?;
-    let bytes =
-        fetch(Some(release)).ok_or("Download failed. Check your connection and try again.")?;
-    if !verified(&bytes, release) {
-        return Err(VERIFY_ERROR);
-    }
-    let old = fs::read(&exe).map_err(|_| WRITE_ERROR)?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| WRITE_ERROR)?
-        .as_millis();
-    let mut name = exe.as_os_str().to_owned();
-    name.push(format!(".{stamp}.bak"));
-    let backup = std::path::PathBuf::from(name);
-    let staged = backup.with_extension("pending");
-    write_new(&backup, &old)?;
-    let result = (|| {
-        write_new(&staged, &bytes)?;
-        let mut cmd = Command::new(&backup);
-        cmd.arg("--finish-update")
-            .arg(std::process::id().to_string())
-            .arg(&release.digest);
-        if tray {
-            cmd.arg("--return-to-tray");
-        }
-        let result = with_verified_file(&backup, &old, || launch_ready(cmd));
-        if result.is_err() {
-            let _ = fs::remove_file(&staged);
-        }
-        result.map_err(|_| "Could not start the update helper. The existing app has been kept.")
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(backup);
-    }
-    result
-}
-
-pub fn finish(args: &[String]) -> InstallResult {
-    let backup = std::env::current_exe().map_err(|_| WRITE_ERROR)?;
-    let staged = backup.with_extension("pending");
-    let base = backup.with_extension("");
-    let exe = base.with_extension("");
-    if backup.extension() != Some("bak".as_ref())
-        || base
-            .extension()
-            .and_then(|s| s.to_str()?.parse::<u128>().ok())
-            .is_none()
-        || !exe
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-    {
-        return Err(VERIFY_ERROR);
-    }
-    let id = ready_id(args).ok_or(VERIFY_ERROR)?;
-    let pid = args
-        .get(2)
-        .and_then(|x| x.parse().ok())
-        .ok_or(VERIFY_ERROR)?;
-    let parent = unsafe {
-        let raw = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-        if raw.is_null() {
-            return Err(WRITE_ERROR);
-        }
-        OwnedHandle::from_raw_handle(raw)
-    };
-    let old = fs::read(&backup).map_err(|_| WRITE_ERROR)?;
-    let new = fs::read(&staged).map_err(|_| WRITE_ERROR)?;
-    if sha256(&new).as_ref() != args.get(3) || !fs::read(&exe).is_ok_and(|d| d == old) {
-        return Err(VERIFY_ERROR);
-    }
-    signal_ready(&id);
-    if unsafe { WaitForSingleObject(parent.as_raw_handle(), 30000) } != WAIT_OBJECT_0 {
-        let _ = fs::remove_file(staged);
-        return Err("The previous instance did not exit. The update was cancelled.");
-    }
-    let tray = args.iter().any(|a| a == "--return-to-tray");
-    let result = replace(&exe, &staged, &old, &new, |path| {
-        launch_ready(restart(path, tray))
-    });
-    if result.is_err() {
-        let _ = fs::remove_file(staged);
-        if fs::read(&exe).is_ok_and(|d| d == old) {
-            let _ = with_verified_file(&exe, &old, || restart(&exe, tray).spawn());
-        }
-    }
-    result
 }
 
 const DAY: Duration = Duration::from_secs(86400);
@@ -774,6 +404,8 @@ pub fn test_release() -> Release {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use installation::{RESTORED, VERIFY_ERROR, launch_ready, replace, verified, write_new};
+    use std::{io, process::Command};
 
     fn fixture() -> serde_json::Value {
         serde_json::json!({"draft":false,"prerelease":false,"tag_name":"v1.10.0",
@@ -812,6 +444,11 @@ mod tests {
             v[key] = value;
             assert!(parse(v.to_string().as_bytes(), "1.0.0").is_none());
         }
+        for size in [0, MAX_ASSET_SIZE + 1] {
+            let mut v = fixture();
+            v["assets"][0]["size"] = serde_json::json!(size);
+            assert!(parse(v.to_string().as_bytes(), "1.0.0").is_none());
+        }
         for key in ["size", "digest", "name", "state"] {
             let mut v = fixture();
             v["assets"][0][key] = serde_json::json!("bad");
@@ -837,6 +474,12 @@ mod tests {
         assert_eq!(fs::read(&exe).unwrap(), b"previous");
         fs::remove_file(&stage).unwrap();
         write_new(&stage, b"abc").unwrap();
+        let rollback = stage.with_extension("rollback");
+        write_new(&rollback, b"unrelated").unwrap();
+        assert!(replace(&exe, &stage, b"previous", b"abc", |_| panic!()).is_err());
+        assert_eq!(fs::read(&rollback).unwrap(), b"unrelated");
+        assert_eq!(fs::read(&exe).unwrap(), b"previous");
+        fs::remove_file(&rollback).unwrap();
         assert_eq!(
             replace(&exe, &stage, b"previous", b"abc", |_| Err(
                 io::Error::other("test")

@@ -1,4 +1,7 @@
 //! Windows CCD backend. Every mutation owns an immutable pre-change snapshot.
+mod topology;
+mod verification;
+
 use crate::model::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -6,6 +9,8 @@ use std::{
     ptr, thread,
     time::Duration,
 };
+use topology::*;
+use verification::*;
 use windows_sys::Win32::{Devices::Display::*, Foundation::LUID};
 const DISPLAYCONFIG_PATH_ACTIVE: u32 = 1;
 
@@ -29,6 +34,13 @@ fn luid(id: LUID) -> (i32, u32) {
 fn source(path: &DISPLAYCONFIG_PATH_INFO) -> ((i32, u32), u32) {
     (luid(path.sourceInfo.adapterId), path.sourceInfo.id)
 }
+// Lossy decoding is safe for labels, but could merge distinct monitor identities.
+fn monitor_identity(text: &[u16]) -> Option<String> {
+    let end = text.iter().position(|c| *c == 0)?;
+    let identity = key(&String::from_utf16(&text[..end]).ok()?);
+    strong_path(&identity).then_some(identity)
+}
+
 fn utf16(text: &[u16]) -> String {
     String::from_utf16_lossy(&text[..text.iter().position(|c| *c == 0).unwrap_or(text.len())])
 }
@@ -104,17 +116,17 @@ fn query(all: bool) -> AppResult<Snapshot> {
                     let code = unsafe { DisplayConfigGetDeviceInfo(&mut target.header) };
                     (
                         code,
-                        key(&utf16(&target.monitorDevicePath)),
+                        monitor_identity(&target.monitorDevicePath),
                         utf16(&target.monitorFriendlyDeviceName),
                     )
                 },
             );
-            if code != 0 || !strong_path(&identity) {
+            let Some(identity) = identity.filter(|_| code == 0) else {
                 if active {
                     return Err("An active monitor has no reliable physical identity. Refresh after Windows finishes detecting displays.".into());
                 }
                 continue;
-            }
+            };
             let device = if active {
                 cached_lookup(&mut sources, source(path), || {
                     let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
@@ -182,30 +194,6 @@ fn query(all: bool) -> AppResult<Snapshot> {
     Err("Displays kept changing while Windows was queried. Refresh and try again.".into())
 }
 
-fn geometry(snapshot: &Snapshot) -> AppResult<BTreeMap<String, Geometry>> {
-    let mut result = BTreeMap::new();
-    let mut sources = BTreeSet::new();
-    for e in snapshot.entries.iter().filter(|e| e.monitor.active) {
-        if result
-            .insert(
-                e.monitor.path.clone(),
-                e.monitor
-                    .geometry
-                    .clone()
-                    .ok_or("Missing active geometry.")?,
-            )
-            .is_some()
-            || !sources.insert(source(&e.path))
-        {
-            return Err("Mirrored displays or duplicate physical targets are not supported. Use an extended desktop.".into());
-        }
-    }
-    if result.is_empty() || result.values().filter(|g| g.x == 0 && g.y == 0).count() != 1 {
-        return Err("An extended desktop with exactly one primary monitor is required.".into());
-    }
-    Ok(result)
-}
-
 pub fn detect() -> AppResult<Vec<Monitor>> {
     detect_with(query, crate::monitor_devices::present_paths)
 }
@@ -258,15 +246,17 @@ fn call(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO], fl
 }
 
 fn persist(snapshot: &Snapshot, allow_changes: bool) -> AppResult<()> {
-    persist_with(snapshot, allow_changes, call)
+    persist_with(snapshot, allow_changes, || query(true), call)
 }
 
 fn persist_with(
     snapshot: &Snapshot,
     allow_changes: bool,
+    latest: impl FnOnce() -> AppResult<Snapshot>,
     mut submit: impl FnMut(&[DISPLAYCONFIG_PATH_INFO], &[DISPLAYCONFIG_MODE_INFO], u32) -> i32,
 ) -> AppResult<()> {
     validate_with(snapshot, allow_changes, &mut submit)?;
+    verify_restore_routes(snapshot, &latest()?)?;
     apply_validated_with(snapshot, allow_changes, &mut submit)
 }
 
@@ -300,171 +290,6 @@ fn apply_validated_with(
     Ok(())
 }
 
-fn same_rate(a: DISPLAYCONFIG_RATIONAL, b: DISPLAYCONFIG_RATIONAL) -> bool {
-    if a.Denominator == 0 || b.Denominator == 0 {
-        return a.Numerator == b.Numerator && a.Denominator == b.Denominator;
-    }
-    u64::from(a.Numerator) * u64::from(b.Denominator)
-        == u64::from(b.Numerator) * u64::from(a.Denominator)
-}
-
-fn target_signal(snapshot: &Snapshot, entry: &Entry) -> AppResult<DISPLAYCONFIG_VIDEO_SIGNAL_INFO> {
-    // QueryDisplayConfig is deliberately not virtual-mode-aware, so this is an ordinary index.
-    let index = unsafe { entry.path.targetInfo.Anonymous.modeInfoIdx } as usize;
-    let mode = snapshot
-        .modes
-        .get(index)
-        .ok_or("Missing target mode during rollback verification.")?;
-    if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
-        || luid(mode.adapterId) != luid(entry.path.targetInfo.adapterId)
-        || mode.id != entry.path.targetInfo.id
-    {
-        return Err("Inconsistent target mode during rollback verification.".into());
-    }
-    Ok(unsafe { mode.Anonymous.targetMode.targetVideoSignalInfo })
-}
-
-fn same_signal(a: DISPLAYCONFIG_VIDEO_SIGNAL_INFO, b: DISPLAYCONFIG_VIDEO_SIGNAL_INFO) -> bool {
-    a.pixelRate == b.pixelRate
-        && same_rate(a.hSyncFreq, b.hSyncFreq)
-        && same_rate(a.vSyncFreq, b.vSyncFreq)
-        && a.activeSize.cx == b.activeSize.cx
-        && a.activeSize.cy == b.activeSize.cy
-        && a.totalSize.cx == b.totalSize.cx
-        && a.totalSize.cy == b.totalSize.cy
-        && a.scanLineOrdering == b.scanLineOrdering
-        // Compare video standard and VSync divider, not the ten reserved bits or struct padding.
-        && unsafe { a.Anonymous.videoStandard & 0x003f_ffff == b.Anonymous.videoStandard & 0x003f_ffff }
-}
-
-fn verify_snapshot(expected: &Snapshot, actual: &Snapshot) -> AppResult<()> {
-    verify_geometry(&geometry(expected)?, &geometry(actual)?)?;
-    verify_modes(expected, actual, false)
-}
-
-fn verify_retained_topology(
-    original: &Snapshot,
-    desired: &BTreeMap<String, Geometry>,
-    actual: &Snapshot,
-) -> AppResult<()> {
-    verify_geometry(desired, &geometry(actual)?)?;
-    verify_modes(original, actual, true)
-}
-
-fn verify_approved_topology(
-    approved: Option<&BTreeMap<String, Geometry>>,
-    actual: &BTreeMap<String, Geometry>,
-) -> AppResult<()> {
-    if approved.is_some_and(|expected| expected != actual) {
-        return Err(
-            "Display setup changed. Refresh and review the request; no monitors were changed."
-                .into(),
-        );
-    }
-    Ok(())
-}
-
-fn verify_modes(expected: &Snapshot, actual: &Snapshot, retained_only: bool) -> AppResult<()> {
-    for entry in expected.entries.iter().filter(|e| e.monitor.active) {
-        let observed = actual
-            .entries
-            .iter()
-            .find(|e| e.monitor.active && e.monitor.path == entry.monitor.path);
-        let observed = match observed {
-            Some(observed) => observed,
-            None if retained_only => continue,
-            None => return Err("Missing physical monitor during mode verification.".into()),
-        };
-        let target = entry.path.targetInfo;
-        let observed_target = observed.path.targetInfo;
-        if source_mode(expected, entry)?.1.pixelFormat
-            != source_mode(actual, observed)?.1.pixelFormat
-            || target.scaling != observed_target.scaling
-            || !same_rate(target.refreshRate, observed_target.refreshRate)
-            || target.scanLineOrdering != observed_target.scanLineOrdering
-            || !same_signal(
-                target_signal(expected, entry)?,
-                target_signal(actual, observed)?,
-            )
-        {
-            return Err(format!(
-                "Display mode verification failed for {}: source format, scaling, refresh rate or target timing differs.",
-                entry.monitor.path
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn wait_for_snapshot(expected: &Snapshot) -> AppResult<()> {
-    wait_for_verified(|actual| verify_snapshot(expected, actual)).map(drop)
-}
-
-// A missing or invalid reading breaks the run, including when the next
-// snapshot would otherwise match a reading from before the interruption.
-fn consecutive(previous: &mut Option<Snapshot>, current: Option<Snapshot>) -> bool {
-    let matches = previous
-        .as_ref()
-        .zip(current.as_ref())
-        .is_some_and(|(last, now)| verify_snapshot(last, now).is_ok());
-    *previous = current;
-    matches
-}
-
-fn wait_for_verified(check: impl Fn(&Snapshot) -> AppResult<()>) -> AppResult<Snapshot> {
-    let mut previous = None;
-    let mut reason = "Display configuration did not stabilise.".to_string();
-    for _ in 0..10 {
-        let current = query(false).and_then(|s| {
-            check(&s)?;
-            Ok(s)
-        });
-        if let Err(e) = &current {
-            reason = e.clone();
-        }
-        if consecutive(&mut previous, current.ok())
-            && let Some(snapshot) = previous.take()
-        {
-            return Ok(snapshot);
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
-    Err(reason)
-}
-
-// Geometry is deliberately rebased to the requested primary; every other
-// mode property must still match the original snapshot.
-fn verify_primary_change(
-    original: &Snapshot,
-    desired: &BTreeMap<String, Geometry>,
-    actual: &Snapshot,
-) -> AppResult<()> {
-    verify_geometry(desired, &geometry(actual)?)?;
-    let mut rebased = actual.clone();
-    for entry in rebased
-        .entries
-        .iter_mut()
-        .filter(|entry| entry.monitor.active)
-    {
-        let original_entry = original
-            .entries
-            .iter()
-            .find(|candidate| {
-                candidate.monitor.active && candidate.monitor.path == entry.monitor.path
-            })
-            .ok_or("Missing monitor during primary-change verification.")?;
-        entry.monitor.geometry = original_entry.monitor.geometry.clone();
-    }
-    verify_snapshot(original, &rebased)
-}
-
-fn wait_for_primary_change(
-    original: &Snapshot,
-    desired: &BTreeMap<String, Geometry>,
-) -> AppResult<()> {
-    wait_for_verified(|actual| verify_primary_change(original, desired, actual)).map(drop)
-}
-
 fn restore_with(
     mut submit: impl FnMut(bool) -> AppResult<()>,
     verify: impl FnOnce() -> AppResult<()>,
@@ -495,96 +320,6 @@ fn source_mode(
     }
     // SAFETY: The mode tag has been checked before reading the source member.
     Ok((index, unsafe { mode.Anonymous.sourceMode }))
-}
-
-fn correction(snapshot: &Snapshot, desired: &BTreeMap<String, Geometry>) -> AppResult<Snapshot> {
-    let mut adjusted = snapshot.clone();
-    let mut bindings = BTreeMap::new();
-    for e in &snapshot.entries {
-        let g = desired
-            .get(&e.monitor.path)
-            .ok_or("Unexpected monitor during arrangement correction.")?;
-        let (index, mut s) = source_mode(snapshot, e)?;
-        if bindings.insert(source(&e.path), (e, g)).is_some() {
-            return Err("Duplicate source binding during arrangement correction.".into());
-        }
-        s.position.x = g.x;
-        s.position.y = g.y;
-        s.width = g.width;
-        s.height = g.height;
-        adjusted.modes[index].Anonymous.sourceMode = s;
-    }
-    let mut paths = Vec::with_capacity(adjusted.paths.len());
-    for mut p in std::mem::take(&mut adjusted.paths) {
-        let (entry, g) = bindings.get(&source(&p)).ok_or("Invalid path binding.")?;
-        p.targetInfo.rotation = g.rotation as i32;
-        if entry.monitor.geometry.as_ref().is_some_and(|old| {
-            old.width != g.width || old.height != g.height || old.rotation != g.rotation
-        }) {
-            // Request fresh target timing when source dimensions/orientation change.
-            p.targetInfo.Anonymous.modeInfoIdx = u32::MAX;
-        }
-        paths.push((!(g.x == 0 && g.y == 0), p));
-    }
-    paths.sort_by_key(|(not_primary, _)| *not_primary);
-    adjusted.paths = paths.into_iter().map(|(_, path)| path).collect();
-    Ok(adjusted)
-}
-
-fn routes(all: &Snapshot, wanted: &BTreeSet<String>) -> AppResult<Vec<DISPLAYCONFIG_PATH_INFO>> {
-    let mut groups = Vec::new();
-    for target in wanted {
-        let mut entries: Vec<_> = all
-            .entries
-            .iter()
-            .filter(|e| e.monitor.path == *target)
-            .collect();
-        if entries.is_empty() {
-            return Err(format!(
-                "A monitor saved in this profile is disconnected: {target}. No displays were changed."
-            ));
-        }
-        entries.sort_by_key(|e| (!e.monitor.active, source(&e.path)));
-        groups.push(entries);
-    }
-    groups.sort_by_key(|g| g.len());
-    fn assign(
-        groups: &[Vec<&Entry>],
-        i: usize,
-        used: &mut BTreeSet<((i32, u32), u32)>,
-        out: &mut Vec<DISPLAYCONFIG_PATH_INFO>,
-        budget: &mut usize,
-    ) -> bool {
-        if i == groups.len() {
-            return true;
-        }
-        if *budget == 0 {
-            return false;
-        }
-        *budget -= 1;
-        for e in &groups[i] {
-            let s = source(&e.path);
-            if used.insert(s) {
-                out.push(e.path);
-                if assign(groups, i + 1, used, out, budget) {
-                    return true;
-                }
-                out.pop();
-                used.remove(&s);
-            }
-        }
-        false
-    }
-    let mut result = Vec::new();
-    if !assign(&groups, 0, &mut BTreeSet::new(), &mut result, &mut 100000) {
-        return Err("Windows has no unique extended-desktop route for this monitor set.".into());
-    }
-    for p in &mut result {
-        p.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-        p.sourceInfo.Anonymous.modeInfoIdx = u32::MAX;
-        p.targetInfo.Anonymous.modeInfoIdx = u32::MAX;
-    }
-    Ok(result)
 }
 
 #[derive(Debug)]
@@ -642,9 +377,12 @@ pub fn apply(
             let corrected = correction(&original, &desired)?;
             validate_with(&corrected, false, call)?;
             let latest = query(false)?;
-            verify_snapshot(&original, &latest).map_err(|_| {
-                "Display setup changed during preflight. Refresh and review the request.".to_owned()
-            })?;
+            verify_snapshot(&original, &latest)
+                .and_then(|_| verify_routes(&original, &corrected.paths, &latest))
+                .map_err(|_| {
+                    "Display setup changed during preflight. Refresh and review the request."
+                        .to_owned()
+                })?;
             Ok((corrected, desired))
         })();
         return finish_preflight_transaction(
@@ -675,7 +413,10 @@ pub fn apply(
         Ok(s) => s,
         Err(e) => return fail(e),
     };
-    if verify_snapshot(&original, &all).is_err() {
+    if verify_snapshot(&original, &all)
+        .and_then(|_| verify_routes(&original, &original.paths, &all))
+        .is_err()
+    {
         return fail("Monitors changed during preflight. Refresh and try again.".into());
     }
     let paths = match routes(&all, wanted) {
@@ -692,7 +433,12 @@ pub fn apply(
             ));
         }
     }
-    match query(false).and_then(|latest| verify_snapshot(&original, &latest)) {
+    // Active-only enumeration cannot detect a disconnected or rebound inactive target.
+    match query(true).and_then(|latest| {
+        verify_snapshot(&original, &latest)?;
+        verify_routes(&original, &original.paths, &latest)?;
+        verify_routes(&all, &paths, &latest)
+    }) {
         Ok(()) => {}
         Err(_) => return fail("Display setup changed during preflight. Refresh and review the request; no monitors were changed.".into()),
     }
@@ -738,8 +484,13 @@ pub fn apply(
         let desired =
             stable.ok_or("Windows did not settle on a consistent display configuration.")?;
         let last = previous.ok_or("Missing display snapshot.")?;
-        verify_snapshot(&last, &query(false)?)?;
-        persist(&correction(&last, &desired)?, primary.is_none())?;
+        let corrected = correction(&last, &desired)?;
+        let allow_changes = primary.is_none();
+        validate_with(&corrected, allow_changes, call)?;
+        let latest = query(false)?;
+        verify_snapshot(&last, &latest)?;
+        verify_routes(&last, &corrected.paths, &latest)?;
+        apply_validated_with(&corrected, allow_changes, call)?;
         wait_for_verified(|s| verify_retained_topology(&original, &desired, s)).map(drop)
     })();
     finish_transaction(transaction, || {
@@ -892,6 +643,41 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn monitor_identity_requires_terminated_valid_utf16() {
+        let path = entry(1, 0, true).monitor.path;
+        let mut units: Vec<_> = path.encode_utf16().collect();
+        assert_eq!(monitor_identity(&units), None);
+        units.push(0);
+        assert_eq!(monitor_identity(&units), Some(key(&path)));
+        units.insert(13, 0xd800);
+        assert_eq!(monitor_identity(&units), None);
+    }
+
+    #[test]
+    fn selected_inactive_route_must_still_reach_the_same_monitor() {
+        let planned = Snapshot {
+            paths: vec![],
+            modes: vec![],
+            entries: vec![entry(1, 0, true), entry(2, 1, false)],
+        };
+        let wanted = planned
+            .entries
+            .iter()
+            .map(|e| e.monitor.path.clone())
+            .collect();
+        let paths = routes(&planned, &wanted).unwrap();
+        let mut latest = planned.clone();
+        latest.entries.reverse();
+        assert!(verify_routes(&planned, &paths, &latest).is_ok());
+        latest.entries[0].monitor.path = entry(3, 1, false).monitor.path;
+        assert!(verify_routes(&planned, &paths, &latest).is_err());
+        latest.entries[0] = entry(2, 2, false);
+        assert!(verify_routes(&planned, &paths, &latest).is_err());
+        latest.entries.remove(0);
+        assert!(verify_routes(&planned, &paths, &latest).is_err());
+    }
+
     #[test]
     fn source_assignment_backtracks_instead_of_cloning() {
         let entries = vec![entry(1, 0, true), entry(1, 1, false), entry(2, 0, false)];
@@ -1240,13 +1026,42 @@ mod tests {
     }
 
     #[test]
+    fn rollback_accepts_deactivation_but_never_submits_a_rebound_route() {
+        let original = active_snapshot();
+        let mut latest = original.clone();
+        latest.entries[0].monitor.active = false;
+        assert!(verify_restore_routes(&original, &latest).is_ok());
+        assert!(verify_routes(&original, &original.paths, &latest).is_err());
+        latest.entries[0].monitor.path = entry(2, 0, false).monitor.path;
+        let mut flags = Vec::new();
+        assert!(
+            persist_with(
+                &original,
+                false,
+                || Ok(latest),
+                |_, _, flag| {
+                    flags.push(flag);
+                    0
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(flags, [SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE]);
+    }
+
+    #[test]
     fn strict_snapshot_submission_never_allows_mode_changes_and_validates_first() {
         let original = active_snapshot();
         let mut flags = Vec::new();
-        persist_with(&original, false, |_, _, flag| {
-            flags.push(flag);
-            0
-        })
+        persist_with(
+            &original,
+            false,
+            || Ok(original.clone()),
+            |_, _, flag| {
+                flags.push(flag);
+                0
+            },
+        )
         .unwrap();
         assert_eq!(
             flags,
@@ -1258,10 +1073,15 @@ mod tests {
         assert!(flags.iter().all(|flag| flag & SDC_ALLOW_CHANGES == 0));
         flags.clear();
         assert!(
-            persist_with(&original, false, |_, _, flag| {
-                flags.push(flag);
-                87
-            })
+            persist_with(
+                &original,
+                false,
+                || Ok(original.clone()),
+                |_, _, flag| {
+                    flags.push(flag);
+                    87
+                }
+            )
             .is_err()
         );
         assert_eq!(flags.len(), 1);

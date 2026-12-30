@@ -1,4 +1,5 @@
 //! Riverbank poses share the existing idle clock and painter.
+use super::sprite::{Mouth, draw_scaled, flames, hippo_pixels};
 use super::*;
 
 const LOOK_START: f32 = 3.9;

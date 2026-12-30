@@ -13,7 +13,7 @@ pub fn strong_path(path: &str) -> bool {
 }
 
 pub fn profile_name_valid(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 100 && !name.chars().any(char::is_control)
+    !name.is_empty() && name.chars().count() <= 100 && !name.chars().any(char::is_control)
 }
 
 pub fn profile_names_equal(left: &str, right: &str) -> bool {
@@ -475,6 +475,12 @@ mod tests {
         assert_eq!(replaced.selected, "work");
         assert_eq!(first.selected, "Work");
     }
+    #[test]
+    fn profile_name_limit_counts_characters_like_the_editor() {
+        assert!(profile_name_valid(&"é🖥".repeat(50)));
+        assert!(!profile_name_valid(&"é".repeat(101)));
+    }
+
     #[test]
     fn profile_replacement_uses_same_unicode_case_rules_as_validation() {
         let targets = BTreeSet::from([r"\\?\DISPLAY#MODEL#A#{GUID}".into()]);

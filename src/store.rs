@@ -93,7 +93,12 @@ fn parse_settings(contents: &str) -> AppResult<Settings> {
 pub fn load(dir: &Path) -> AppResult<(Settings, String)> {
     let path = dir.join("settings.json");
     check_primary_size(&path)?;
-    if !path.exists() && !dir.join("settings.json.bak").exists() {
+    if !path.try_exists().map_err(|e| e.to_string())?
+        && !dir
+            .join("settings.json.bak")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+    {
         let legacy = dir.parent().unwrap_or(dir).join("WorkMonitorSwitcher");
         let (s, w) = import_legacy(&legacy)?;
         save(dir, &s)?;
@@ -211,23 +216,61 @@ pub fn parse_profile(contents: &str) -> AppResult<BTreeSet<String>> {
     Ok(targets)
 }
 
+fn legacy_json<T: serde::de::DeserializeOwned>(dir: &Path, name: &str) -> AppResult<Option<T>> {
+    let path = dir.join(name);
+    if !path
+        .try_exists()
+        .map_err(|e| format!("Cannot check {name}: {e}"))?
+    {
+        return Ok(None);
+    }
+    read(&path)
+        .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
+        .map(Some)
+        .map_err(|e| format!("Cannot import {name}: {e}. Fix the file and restart to retry."))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct LegacyAlias {
+    last_native_target_path: Option<String>,
+    name: Option<String>,
+    preferred_order: Option<i64>,
+    is_fallback_primary: Option<bool>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct LegacyUi {
+    selected_layout_profile: Option<String>,
+    dark_mode: Option<bool>,
+    always_on_top: Option<bool>,
+    minimize_to_tray: Option<bool>,
+    confirm_before_disable: Option<bool>,
+}
+
 pub fn import_legacy(legacy: &Path) -> AppResult<(Settings, String)> {
     let mut settings = Settings::default();
-    if !legacy.exists() {
+    if !legacy.try_exists().map_err(|e| e.to_string())? {
         return Ok((
             settings,
             "Create a profile by saving your current enabled monitors.".into(),
         ));
     }
-    let mut warnings = Vec::new();
-    let profile_names: Vec<String> = read(&legacy.join("layouts/profiles.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| vec!["Default".into()]);
+    let profile_names = match legacy_json::<Vec<String>>(legacy, "layouts/profiles.json")? {
+        Some(names) => names,
+        None if legacy
+            .join("monitor-layout.cfg")
+            .try_exists()
+            .map_err(|e| e.to_string())? =>
+        {
+            vec!["Default".into()]
+        }
+        None => Vec::new(),
+    };
     for name in profile_names {
         if name.is_empty() || name.contains(['/', '\\', ':']) || name == "." || name == ".." {
-            warnings.push("Skipped an invalid legacy profile name.".into());
-            continue;
+            return Err("Invalid legacy profile name in layouts/profiles.json.".into());
         }
         let path = if name.eq_ignore_ascii_case("Default") {
             legacy.join("monitor-layout.cfg")
@@ -236,11 +279,10 @@ pub fn import_legacy(legacy: &Path) -> AppResult<(Settings, String)> {
         };
         let import = (|| -> AppResult<Profile> {
             let targets = parse_profile(&read(&path)?)?;
-            let sidecar: Value = serde_json::from_str(&read(&PathBuf::from(format!(
-                "{}.identity.json",
-                path.display()
-            )))?)
-            .map_err(|e| e.to_string())?;
+            let mut identity = path.as_os_str().to_owned();
+            identity.push(".identity.json");
+            let sidecar: Value =
+                serde_json::from_str(&read(Path::new(&identity))?).map_err(|e| e.to_string())?;
             let identities = sidecar["Monitors"]
                 .as_array()
                 .ok_or("Missing identity sidecar monitors.")?;
@@ -260,47 +302,55 @@ pub fn import_legacy(legacy: &Path) -> AppResult<(Settings, String)> {
         })();
         match import {
             Ok(p) => settings.profiles.push(p),
-            Err(e) => warnings.push(format!("Could not import {name}: {e}")),
+            Err(e) => {
+                return Err(format!(
+                    "Could not import {name}: {e}. Fix the profile and restart to retry."
+                ));
+            }
         }
     }
-    if let Ok(text) = read(&legacy.join("monitor-aliases.json"))
-        && let Ok(aliases) = serde_json::from_str::<BTreeMap<String, Value>>(&text)
+    if let Some(aliases) =
+        legacy_json::<BTreeMap<String, LegacyAlias>>(legacy, "monitor-aliases.json")?
     {
         let mut order = Vec::new();
         for alias in aliases.values() {
-            let Some(path) = alias["LastNativeTargetPath"]
-                .as_str()
+            let Some(path) = alias
+                .last_native_target_path
+                .as_deref()
                 .filter(|p| strong_path(p))
             else {
                 continue;
             };
             let path = key(path);
-            if let Some(name) = alias["Name"].as_str() {
-                settings.aliases.insert(path.clone(), name.to_owned());
+            if let Some(name) = alias.name.as_ref().filter(|name| !name.trim().is_empty())
+                && let Some(previous) = settings.aliases.insert(path.clone(), name.clone())
+                && previous != *name
+            {
+                return Err(
+                    "Conflicting names for the same monitor in monitor-aliases.json.".into(),
+                );
             }
-            order.push((
-                alias["PreferredOrder"].as_i64().unwrap_or(i64::MAX),
-                path.clone(),
-            ));
-            if alias["IsFallbackPrimary"].as_bool() == Some(true) {
+            order.push((alias.preferred_order.unwrap_or(i64::MAX), path.clone()));
+            if alias.is_fallback_primary == Some(true) {
                 settings.fallback = Some(path);
             }
         }
         order.sort();
-        settings.order = order.into_iter().map(|(_, p)| p).collect();
+        let mut seen = BTreeSet::new();
+        settings.order = order
+            .into_iter()
+            .map(|(_, p)| p)
+            .filter(|p| seen.insert(p.clone()))
+            .collect();
     }
-    if let Ok(text) = read(&legacy.join("ui-settings.json"))
-        && let Ok(ui) = serde_json::from_str::<Value>(&text)
-    {
-        settings.selected = ui["SelectedLayoutProfile"]
-            .as_str()
-            .unwrap_or("Default")
-            .to_owned();
-        settings.preferences.dark = ui["DarkMode"].as_bool().unwrap_or(true);
-        settings.preferences.always_on_top = ui["AlwaysOnTop"].as_bool().unwrap_or(false);
-        settings.preferences.minimise_to_tray = ui["MinimizeToTray"].as_bool().unwrap_or(true);
-        settings.preferences.confirm_disabling =
-            ui["ConfirmBeforeDisable"].as_bool().unwrap_or(true);
+    if let Some(ui) = legacy_json::<LegacyUi>(legacy, "ui-settings.json")? {
+        if let Some(selected) = ui.selected_layout_profile {
+            settings.selected = selected;
+        }
+        settings.preferences.dark = ui.dark_mode.unwrap_or(true);
+        settings.preferences.always_on_top = ui.always_on_top.unwrap_or(false);
+        settings.preferences.minimise_to_tray = ui.minimize_to_tray.unwrap_or(true);
+        settings.preferences.confirm_disabling = ui.confirm_before_disable.unwrap_or(true);
     }
     if !settings
         .profiles
@@ -319,14 +369,7 @@ pub fn import_legacy(legacy: &Path) -> AppResult<(Settings, String)> {
         settings.profiles.len(),
         settings.aliases.len()
     );
-    Ok((
-        settings,
-        if warnings.is_empty() {
-            imported
-        } else {
-            format!("{imported} {}", warnings.join(" "))
-        },
-    ))
+    Ok((settings, imported))
 }
 
 pub fn read_diagnostics(dir: &Path) -> AppResult<String> {
@@ -356,6 +399,69 @@ pub fn log(dir: &Path, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_import_retries_after_bad_files_and_preserves_windows_paths() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+        let mut name: Vec<u16> = format!(
+            "legacy-test-{}-{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        )
+        .encode_utf16()
+        .collect();
+        name.push(0xd800);
+        let directory = crate::test_dir::TestDir::new();
+        let root = directory.path().join(OsString::from_wide(&name));
+        fs::create_dir(&root).unwrap();
+        let dir = root.join("WorkMonitorSwitcher");
+        fs::create_dir_all(dir.join("layouts")).unwrap();
+        let primary = dir.join("settings.json");
+        let index = dir.join("layouts/profiles.json");
+        fs::write(&index, "{").unwrap();
+        assert!(load(&dir).unwrap_err().contains("profiles.json"));
+        assert!(!primary.exists());
+
+        let path = r"\\?\DISPLAY#MODEL#A#{GUID}";
+        fs::write(&index, r#"["Default"]"#).unwrap();
+        fs::write(
+            dir.join("monitor-layout.cfg"),
+            format!("NativeProfileVersion=1\nMonitorDevicePath={path}"),
+        )
+        .unwrap();
+        assert!(load(&dir).is_err());
+        assert!(!primary.exists());
+        fs::write(
+            dir.join("monitor-layout.cfg.identity.json"),
+            serde_json::json!({"Monitors":[{"NativeTargetPath":path}]}).to_string(),
+        )
+        .unwrap();
+        let ui = dir.join("ui-settings.json");
+        fs::write(&ui, r#"{"DarkMode":"invalid"}"#).unwrap();
+        assert!(load(&dir).unwrap_err().contains("ui-settings.json"));
+        assert!(!primary.exists());
+        fs::write(&ui, r#"{"DarkMode":false}"#).unwrap();
+        let aliases = dir.join("monitor-aliases.json");
+        let names = |other: &str| {
+            serde_json::json!({
+                "first":{"LastNativeTargetPath":path,"Name":"Desk"},
+                "second":{"LastNativeTargetPath":path.to_ascii_lowercase(),"Name":other}
+            })
+            .to_string()
+        };
+        fs::write(&aliases, names("Different")).unwrap();
+        assert!(load(&dir).unwrap_err().contains("Conflicting"));
+        assert!(!primary.exists());
+        fs::write(&aliases, names(" ")).unwrap();
+        let (settings, _) = load(&dir).unwrap();
+        assert_eq!(settings.order, [path]);
+        assert_eq!(settings.aliases[path], "Desk");
+        assert!(!settings.preferences.dark);
+        assert!(settings.profile().unwrap().targets.contains(path));
+        assert!(primary.exists());
+        assert!(load(&dir).unwrap().1.is_empty());
+    }
+
     #[test]
     fn loaded_monitor_identities_are_canonical_and_duplicate_targets_are_rejected() {
         let native = r"\\?\DISPLAY#MODEL#A#{GUID}";
@@ -389,12 +495,8 @@ mod tests {
     #[test]
     fn a_locked_backup_leaves_both_existing_files_untouched() {
         use std::os::windows::fs::OpenOptionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "monitor-locked-backup-test-{}-{}",
-            std::process::id(),
-            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&dir).unwrap();
+        let directory = crate::test_dir::TestDir::new();
+        let dir = directory.path().to_owned();
         let original = Settings::default();
         save(&dir, &original).unwrap();
         save(&dir, &original).unwrap();
@@ -424,7 +526,6 @@ mod tests {
         assert_eq!(fs::read(&backup).unwrap(), primary_bytes);
         fs::remove_file(&backup).unwrap();
         fs::remove_file(&path).unwrap();
-        fs::remove_dir(&dir).unwrap();
     }
 
     #[test]
@@ -440,8 +541,8 @@ mod tests {
     }
     #[test]
     fn recovered_non_utf8_settings_can_be_saved_without_losing_the_good_backup() {
-        let dir =
-            std::env::temp_dir().join(format!("monitor-non-utf8-test-{}", std::process::id()));
+        let directory = crate::test_dir::TestDir::new();
+        let dir = directory.path().to_owned();
         let settings = Settings::default()
             .with_profile(
                 "Saved",
@@ -461,14 +562,11 @@ mod tests {
         let (saved, warning) = load(&dir).unwrap();
         assert_eq!(saved.selected, "Saved");
         assert!(warning.is_empty());
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn oversized_primary_is_preserved_and_never_loaded_as_writable_backup_recovery() {
-        let dir = std::env::temp_dir().join(format!(
-            "monitor-oversized-primary-test-{}",
-            std::process::id()
-        ));
+        let directory = crate::test_dir::TestDir::new();
+        let dir = directory.path().to_owned();
         let settings = Settings::default();
         save(&dir, &settings).unwrap();
         save(&dir, &settings).unwrap();
@@ -486,18 +584,11 @@ mod tests {
         );
         assert_eq!(fs::read(dir.join("settings.json.bak")).unwrap(), backup);
         assert!(!dir.join("settings.json.pending").exists());
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn unsupported_primary_never_recovers_or_overwrites_an_older_backup() {
-        let dir = std::env::temp_dir().join(format!(
-            "monitor-version-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let directory = crate::test_dir::TestDir::new();
+        let dir = directory.path().to_owned();
         let old = Settings::default();
         save(&dir, &old).unwrap();
         save(&dir, &old).unwrap();
@@ -525,7 +616,6 @@ mod tests {
             assert_eq!(fs::read(dir.join("settings.json.bak")).unwrap(), backup);
             assert!(!dir.join("settings.json.pending").exists());
         }
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn saves_windows_paths_without_lossy_unicode_conversion() {
@@ -534,15 +624,16 @@ mod tests {
             .encode_utf16()
             .collect();
         name.push(0xd800);
-        let dir = std::env::temp_dir().join(OsString::from_wide(&name));
+        let directory = crate::test_dir::TestDir::new();
+        let dir = directory.path().join(OsString::from_wide(&name));
         assert!(!dir.exists());
         save(&dir, &Settings::default()).unwrap();
         assert!(load(&dir).is_ok());
-        fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn missing_settings_recovers_the_existing_backup_instead_of_reimporting() {
-        let dir = std::env::temp_dir().join(format!("monitor-backup-test-{}", std::process::id()));
+        let directory = crate::test_dir::TestDir::new();
+        let dir = directory.path().to_owned();
         let settings = Settings::default()
             .with_profile(
                 "Saved",
@@ -556,11 +647,11 @@ mod tests {
         assert_eq!(recovered.selected, "Saved");
         assert_eq!(recovered.profiles.len(), 1);
         assert!(warning.contains("Recovered"));
-        fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn oversized_settings_do_not_overwrite_the_readable_copy() {
-        let dir = std::env::temp_dir().join(format!("monitor-size-test-{}", std::process::id()));
+        let directory = crate::test_dir::TestDir::new();
+        let dir = directory.path().to_owned();
         let settings = Settings::default();
         save(&dir, &settings).unwrap();
         let mut oversized = settings.clone();
@@ -569,7 +660,6 @@ mod tests {
             .insert("test".into(), "x".repeat(MAX_FILE_BYTES as usize));
         assert!(save(&dir, &oversized).is_err());
         assert!(load(&dir).unwrap().0.aliases.is_empty());
-        fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn import_rejects_weak_or_duplicate_paths() {
@@ -584,13 +674,8 @@ mod tests {
     }
     #[test]
     fn corruption_does_not_destroy_last_good_backup() {
-        let dir = std::env::temp_dir().join(format!(
-            "monitor-rust-test-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let directory = crate::test_dir::TestDir::new();
+        let dir = directory.path().to_owned();
         let a = Settings::default();
         save(&dir, &a).unwrap();
         save(&dir, &a).unwrap();
@@ -599,6 +684,5 @@ mod tests {
         assert!(!warning.is_empty());
         save(&dir, &recovered).unwrap();
         assert!(load(&dir).is_ok());
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

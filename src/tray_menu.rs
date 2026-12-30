@@ -1,7 +1,14 @@
 //! Native, keyboard-accessible popup menus with explicit light/dark rendering.
 //! No undocumented Windows theme APIs are used.
 use crate::{model::*, tray::TrayEvent};
-use std::{collections::BTreeSet, mem::size_of, ptr, sync::Mutex};
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
+    mem::size_of,
+    ptr,
+    rc::Rc,
+    sync::Mutex,
+};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -260,6 +267,7 @@ impl Palette {
 }
 
 struct Row {
+    key: usize,
     glyph: Option<u16>,
     icons: HFONT,
     label: Vec<u16>,
@@ -270,6 +278,18 @@ struct Row {
     font: HFONT,
     dpi: u32,
 }
+
+// Owner-draw messages can also describe unrelated menus. Pass an opaque key
+// through Windows and release the registry borrow before calling GDI.
+thread_local! {
+    static NEXT_KEY: Cell<usize> = const { Cell::new(1) };
+    static LIVE_ROWS: RefCell<BTreeMap<usize, Rc<Row>>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+fn live_row(key: usize) -> Option<Rc<Row>> {
+    LIVE_ROWS.with_borrow(|rows| rows.get(&key).cloned())
+}
+
 impl Row {
     fn px(&self, value: i32) -> i32 {
         (value as i64 * self.dpi as i64 / 96) as i32
@@ -278,9 +298,7 @@ impl Row {
 
 struct Menu {
     root: HMENU,
-    // Boxes keep the item-data pointers stable until DestroyMenu has completed.
-    #[allow(clippy::vec_box)]
-    rows: Vec<Box<Row>>,
+    rows: Vec<Rc<Row>>,
     events: Vec<Option<TrayEvent>>,
     icons: HFONT,
     font: HFONT,
@@ -295,6 +313,11 @@ impl Drop for Menu {
             if !self.root.is_null() {
                 DestroyMenu(self.root);
             }
+            LIVE_ROWS.with_borrow_mut(|rows| {
+                for row in &self.rows {
+                    rows.remove(&row.key);
+                }
+            });
             if !self.font.is_null() {
                 DeleteObject(self.font);
             }
@@ -380,17 +403,20 @@ impl Menu {
     }
     fn append(&mut self, popup: HMENU, items: Vec<Item>) -> AppResult<()> {
         for item in items {
+            let id = u32::try_from(self.events.len()).map_err(|_| "Too many tray menu items.")?;
+            let key = NEXT_KEY.get();
+            NEXT_KEY.set(key.checked_add(1).ok_or("Tray menu keys exhausted.")?);
             let submenu = if item.children.is_empty() {
                 ptr::null_mut()
             } else {
                 self.create_popup()?
             };
-            let id = u32::try_from(self.events.len()).map_err(|_| "Too many tray menu items.")?;
             let glyph = item.glyph();
             self.events
                 .push(if item.enabled { item.event } else { None });
             let separator = item.label.is_empty();
-            let mut row = Box::new(Row {
+            let mut row = Row {
+                key,
                 glyph,
                 icons: self.icons,
                 label: item.label.encode_utf16().chain(Some(0)).collect(),
@@ -400,7 +426,7 @@ impl Menu {
                 palette: self.palette,
                 font: self.font,
                 dpi: self.dpi,
-            });
+            };
             let info = MENUITEMINFOW {
                 cbSize: size_of::<MENUITEMINFOW>() as u32,
                 fMask: MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_DATA | MIIM_STRING | MIIM_SUBMENU,
@@ -416,7 +442,7 @@ impl Menu {
                 },
                 wID: id,
                 hSubMenu: submenu,
-                dwItemData: (&*row as *const Row) as usize,
+                dwItemData: key,
                 dwTypeData: row.label.as_mut_ptr(),
                 cch: row.label.len().saturating_sub(1) as u32,
                 ..Default::default()
@@ -429,6 +455,10 @@ impl Menu {
                 }
                 return Err("Windows could not add a tray menu item.".into());
             }
+            let row = Rc::new(row);
+            LIVE_ROWS.with_borrow_mut(|rows| {
+                rows.insert(key, Rc::clone(&row));
+            });
             self.rows.push(row);
             if !submenu.is_null() {
                 self.append(submenu, item.children)?;
@@ -597,13 +627,18 @@ pub fn show(hwnd: HWND) -> AppResult<Option<TrayEvent>> {
 
 /// # Safety
 /// `lp` must be the live, aligned and exclusively writable pointer supplied
-/// with `WM_MEASUREITEM`. Menu item data must be a live `Row` owned by our menu.
+/// with `WM_MEASUREITEM`, or zero.
 pub unsafe fn measure(hwnd: HWND, lp: LPARAM) -> bool {
-    let info = unsafe { &mut *(lp as *mut MEASUREITEMSTRUCT) };
-    if info.CtlType != ODT_MENU || info.itemData == 0 {
+    if lp == 0 {
         return false;
     }
-    let row = unsafe { &*(info.itemData as *const Row) };
+    let info = unsafe { &mut *(lp as *mut MEASUREITEMSTRUCT) };
+    if info.CtlType != ODT_MENU {
+        return false;
+    }
+    let Some(row) = live_row(info.itemData) else {
+        return false;
+    };
     let dc = unsafe { GetDC(hwnd) };
     if dc.is_null() {
         return false;
@@ -630,14 +665,18 @@ pub unsafe fn measure(hwnd: HWND, lp: LPARAM) -> bool {
 }
 
 /// # Safety
-/// `lp` must be the live, aligned pointer supplied with `WM_DRAWITEM`.
-/// Menu item data must be a live `Row` owned by our menu.
+/// `lp` must be the live, aligned pointer supplied with `WM_DRAWITEM`, or zero.
 pub unsafe fn draw(lp: LPARAM) -> bool {
-    let info = unsafe { &*(lp as *const DRAWITEMSTRUCT) };
-    if info.CtlType != ODT_MENU || info.itemData == 0 {
+    if lp == 0 {
         return false;
     }
-    let row = unsafe { &*(info.itemData as *const Row) };
+    let info = unsafe { &*(lp as *const DRAWITEMSTRUCT) };
+    if info.CtlType != ODT_MENU {
+        return false;
+    }
+    let Some(row) = live_row(info.itemData) else {
+        return false;
+    };
     let disabled = info.itemState & (ODS_DISABLED | ODS_GRAYED) != 0;
     let highlighted = !disabled && info.itemState & ODS_SELECTED != 0;
     unsafe {
@@ -884,6 +923,36 @@ mod tests {
         settings.profiles.clear();
         state.sync_settings(&settings);
         assert!(state.settings.profiles.is_empty());
+    }
+
+    #[test]
+    fn owner_draw_rejects_unknown_and_expired_keys() {
+        let menu = Menu::new(ptr::null_mut(), &State::default()).unwrap();
+        let key = menu.rows[0].key;
+        let other = Menu::new(ptr::null_mut(), &State::default()).unwrap();
+        assert!(live_row(key).is_some());
+        drop(menu);
+        assert!(live_row(other.rows[0].key).is_some());
+        for invalid in [0, usize::MAX, key] {
+            assert!(live_row(invalid).is_none());
+            let mut measurement = MEASUREITEMSTRUCT {
+                CtlType: ODT_MENU,
+                itemData: invalid,
+                ..Default::default()
+            };
+            let drawing = DRAWITEMSTRUCT {
+                CtlType: ODT_MENU,
+                itemData: invalid,
+                ..Default::default()
+            };
+            unsafe {
+                assert!(!measure(
+                    ptr::null_mut(),
+                    (&mut measurement as *mut MEASUREITEMSTRUCT) as LPARAM,
+                ));
+                assert!(!draw((&drawing as *const DRAWITEMSTRUCT) as LPARAM));
+            }
+        }
     }
 
     #[test]

@@ -1,39 +1,10 @@
-// Language: en-GB. Included inside main.rs's test module; no live registry operations.
-
-struct StartupSettingsDirectory(PathBuf);
-
-impl StartupSettingsDirectory {
-    fn new() -> Self {
-        let suffix = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "monitor-startup-page-{}-{suffix}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for StartupSettingsDirectory {
-    fn drop(&mut self) {
-        if self.0.starts_with(std::env::temp_dir())
-            && self
-                .0
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().starts_with("monitor-startup-page-"))
-        {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-}
+//! Startup settings with a simulated registry.
+use super::*;
 
 fn assert_unrelated_settings_save_ignores_startup(entry: AppResult<Option<String>>) {
-    let directory = StartupSettingsDirectory::new();
+    let directory = crate::test_dir::TestDir::new();
     let mut app = application();
-    app.dir = directory.0.clone();
+    app.dir = directory.path().to_owned();
     store::save(&app.dir, &app.settings).unwrap();
     app.startup_registered = None;
     app.startup_choice_dirty = false;
@@ -64,18 +35,21 @@ fn assert_unrelated_settings_save_ignores_startup(entry: AppResult<Option<String
 }
 
 fn assert_requested_startup_save_preserves_unusable_entry(entry: AppResult<Option<String>>) {
-    let directory = StartupSettingsDirectory::new();
+    let directory = crate::test_dir::TestDir::new();
     let mut app = application();
-    app.dir = directory.0.clone();
+    app.dir = directory.path().to_owned();
     store::save(&app.dir, &app.settings).unwrap();
     let before = std::fs::read(app.dir.join("settings.json")).unwrap();
-    app.startup_registered = None;
-    app.startup_choice = !app.settings.preferences.start_with_windows;
-    app.startup_choice_dirty = true;
-    app.settings_draft.preferences.dark = !app.settings.preferences.dark;
+    let original = !app.settings.preferences.start_with_windows;
+    app.startup_registered = Some(original);
+    app.startup_choice = original;
+    app.set_startup_choice(!original);
+    let new_dark = !app.settings.preferences.dark;
+    app.settings_draft.preferences.dark = new_dark;
     let (saved, reads, writes) = startup::with_test_registry(entry, || app.save_settings_page());
     assert!(!saved);
-    assert_eq!((reads, writes), (1, 0));
+    assert_eq!((reads, writes), (2, 0), "Save and refresh both read");
+    assert_eq!(app.startup_registered, None);
     assert_eq!(
         std::fs::read(app.dir.join("settings.json")).unwrap(),
         before
@@ -84,6 +58,37 @@ fn assert_requested_startup_save_preserves_unusable_entry(entry: AppResult<Optio
         app.startup_choice_dirty,
         "Failed explicit startup change must remain unsaved"
     );
+    app.set_startup_choice(original);
+    assert!(!app.startup_choice_dirty);
+    let (saved, reads, writes) =
+        startup::with_test_registry(Err("Still unavailable".into()), || app.save_settings_page());
+    assert!(saved);
+    assert_eq!((reads, writes), (0, 0));
+    let (persisted, _) = store::load(&app.dir).unwrap();
+    assert_eq!(persisted.preferences.dark, new_dark);
+    assert_eq!(persisted.preferences.start_with_windows, !original);
+}
+
+#[test]
+fn tray_startup_click_respects_displayed_state_after_external_change() {
+    let directory = crate::test_dir::TestDir::new();
+    let mut app = application();
+    app.dir = directory.path().to_owned();
+    let command = startup::command(&std::env::current_exe().unwrap()).unwrap();
+    for displayed in [false, true] {
+        app.startup_registered = Some(displayed);
+        app.startup_choice = displayed;
+        let entry = (!displayed).then(|| command.clone());
+        let (_, reads, writes) = startup::with_test_registry(Ok(entry), || {
+            app.toggle_preference(tray_menu::Preference::StartWithWindows);
+        });
+        assert_eq!((reads, writes), (1, 0));
+        assert_eq!(app.startup_registered, Some(!displayed));
+        assert_eq!(app.startup_choice, !displayed);
+        assert!(!app.startup_choice_dirty);
+        let (persisted, _) = store::load(&app.dir).unwrap();
+        assert_eq!(persisted.preferences.start_with_windows, !displayed);
+    }
 }
 
 #[test]
@@ -112,4 +117,14 @@ fn requested_startup_save_preserves_unreadable_entry_and_settings() {
     assert_requested_startup_save_preserves_unusable_entry(Err(
         "Synthetic unreadable startup entry.".into(),
     ));
+}
+
+#[test]
+fn undo_after_registry_change_compares_the_refreshed_value() {
+    let mut app = application();
+    app.startup_choice = true;
+    app.startup_choice_dirty = true;
+    app.startup_registered = Some(true);
+    app.set_startup_choice(false);
+    assert!(app.startup_choice_dirty);
 }

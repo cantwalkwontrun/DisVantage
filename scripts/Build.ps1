@@ -1,4 +1,4 @@
-param([string]$ToolchainBin, [switch]$TestOnly)
+param([string]$ToolchainBin, [switch]$TestOnly, [string]$OutputDirectory = (Join-Path $PSScriptRoot "..\dist"))
 $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if (-not $ToolchainBin) {
@@ -8,6 +8,8 @@ if (-not $ToolchainBin) {
 }
 $previous = @{}
 foreach ($name in @('PATH','RUSTC','CARGO_ENCODED_RUSTFLAGS')) { $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+$OutputDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+$consoleEncoding = [Console]::OutputEncoding
 Push-Location $projectRoot
 try {
     $env:PATH = $ToolchainBin + ';' + $env:PATH
@@ -19,13 +21,30 @@ try {
     & (Join-Path $ToolchainBin 'cargo.exe') test --locked
     if ($LASTEXITCODE -ne 0) { throw 'Regression tests failed.' }
     if (-not $TestOnly) {
-        & (Join-Path $ToolchainBin 'cargo.exe') build --release --locked
+        # Cargo resolves target directories (including CARGO_TARGET_DIR) and target triples.
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $artifacts = @(& (Join-Path $ToolchainBin 'cargo.exe') build --release --locked --bin DisVantage --message-format=json-render-diagnostics |
+            ForEach-Object {
+                $message = $_ | ConvertFrom-Json
+                if ($message.reason -eq 'compiler-artifact' -and $message.target.name -eq 'DisVantage' -and
+                    $message.target.kind -contains 'bin' -and $message.executable) {
+                    $message.executable
+                }
+            })
         if ($LASTEXITCODE -ne 0) { throw 'Release build failed.' }
+        if ($artifacts.Count -ne 1) { throw 'Expected one DisVantage executable from Cargo.' }
         & (Join-Path $PSScriptRoot 'Write-BuildOutput.ps1') `
-            -SourceExecutable (Join-Path $projectRoot 'target\x86_64-pc-windows-msvc\release\DisVantage.exe') `
-            -OutputDirectory (Join-Path $projectRoot 'dist')
+            -SourceExecutable $artifacts[0] `
+            -OutputDirectory $OutputDirectory
     }
 } finally {
+    if (-not $TestOnly) { [Console]::OutputEncoding = $consoleEncoding }
     Pop-Location
-    foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process') }
+    foreach ($name in $previous.Keys) {
+        if ($null -eq $previous[$name]) {
+            Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+        } else {
+            [Environment]::SetEnvironmentVariable($name, $previous[$name], 'Process')
+        }
+    }
 }

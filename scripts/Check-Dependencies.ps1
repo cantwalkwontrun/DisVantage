@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 # exemption for new advisories, security findings or future dependency versions.
 $acceptedMaintenance = @{
     'RUSTSEC-2026-0192' = @('ttf-parser', '0.25.1')
-    'RUSTSEC-2026-0370' = @('zvariant', '5.15.1')
+    'RUSTSEC-2026-0370' = @('zvariant', '5.15.2')
     'RUSTSEC-2026-0371' = @('zbus_names', '4.3.5')
     'RUSTSEC-2026-0372' = @('zvariant_derive', '5.15.1')
 }

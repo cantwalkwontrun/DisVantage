@@ -1,11 +1,8 @@
 # Language: en-GB
 # All fixtures use synthetic values in an isolated, ignored Git repository.
 $ErrorActionPreference = 'Stop'
-$projectRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$fixtureRoot = Join-Path $projectRoot ('.build\privacy-tests\' + [guid]::NewGuid().ToString('N'))
+$fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('dv-privacy-' + [guid]::NewGuid().ToString('N'))
 $fixtureScripts = Join-Path $fixtureRoot 'scripts'
-New-Item -ItemType Directory -Path $fixtureScripts -Force | Out-Null
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Check-Privacy.ps1') -Destination $fixtureScripts
 $audit = Join-Path $fixtureScripts 'Check-Privacy.ps1'
 $encoding = [Text.UTF8Encoding]::new($false)
 $previousProfile = $env:USERPROFILE
@@ -32,7 +29,10 @@ function Assert-Audit([bool]$ShouldPass, [string]$Name) {
     $script:checks++
 }
 
+New-Item -ItemType Directory -Path $fixtureRoot | Out-Null
 try {
+    New-Item -ItemType Directory -Path $fixtureScripts | Out-Null
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Check-Privacy.ps1') -Destination $fixtureScripts
     # Do not inspect or mutate the user's actual application data or identity.
     $env:USERPROFILE = 'C:\Users\PrivacyFixture'
     $env:APPDATA = Join-Path $fixtureRoot 'synthetic-appdata'
@@ -76,4 +76,6 @@ try {
 } finally {
     $env:USERPROFILE = $previousProfile
     $env:APPDATA = $previousAppData
+    if ([IO.File]::GetAttributes($fixtureRoot) -band [IO.FileAttributes]::ReparsePoint) { throw "Unexpected link at $fixtureRoot" }
+    Remove-Item -LiteralPath $fixtureRoot -Recurse -Force
 }

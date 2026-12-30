@@ -1,19 +1,24 @@
-# DisVantage 1.3.3
+# DisVantage 1.3.4
 
 Download **DisVantage.exe** for Windows 10 or 11 (x64). Save it in a permanent
 folder and open it. No installer, .NET runtime or third-party display tool is required.
 
 ## What's new
 
-- The reeds part as the hippo brushes past and spring back behind him.
-- The hippo passes behind the reeds when he swims out into the river and
-  steps back in front as he returns to the bank.
-- The stalks bend where the hippo touches them. Their roots stay planted,
-  and the breeze still moves the reeds independently.
+- Reordering monitors now keeps a place for disconnected displays when
+  you reconnect them.
+- DisVantage rechecks display connections before applying changes or
+  restoring the previous setup. If a connection changes while saving a
+  profile, your draft stays open for review.
+- Profile previews show which monitor will become the main display if
+  your current one is disabled.
+- Startup settings handle failed saves more reliably. Choosing Later on
+  an overdue update no longer immediately reopens the prompt.
+- The hippo resumes smoothly after the window has been hidden.
 
 ## Upgrading
 
-In v1.3.1 or v1.3.2, choose **Check for updates** in Settings or the tray menu.
+In v1.3.1 to v1.3.3, choose **Check for updates** in Settings or the tray menu.
 
 To upgrade manually, choose **Exit** from the tray menu, back up your
 executable and replace it with **DisVantage.exe** in the same folder.

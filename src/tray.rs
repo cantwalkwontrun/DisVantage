@@ -123,7 +123,26 @@ fn notify_icon(hwnd: HWND, action: NOTIFY_ICON_MESSAGE) -> bool {
 }
 
 fn register_icon(hwnd: HWND) -> bool {
-    notify_icon(hwnd, NIM_ADD)
+    // A failed modification can leave the original icon registered. In that
+    // case Explorer rejects a duplicate add, but a later modify can succeed.
+    notify_icon(hwnd, NIM_ADD) || notify_icon(hwnd, NIM_MODIFY)
+}
+
+fn refresh_icon(mut notify: impl FnMut(NOTIFY_ICON_MESSAGE) -> bool) -> bool {
+    notify(NIM_MODIFY) || notify(NIM_ADD)
+}
+
+fn publish_registration(available: bool) {
+    ICON_AVAILABLE.store(available, Ordering::Release);
+    REGISTRATION_RESET.store(true, Ordering::Release);
+    if let Some(state) = native_state() {
+        if available {
+            state.context.request_repaint();
+        } else {
+            // Keep the app reachable while maintenance retries registration.
+            reveal(&state, false);
+        }
+    }
 }
 
 unsafe fn is_display_change(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
@@ -163,12 +182,24 @@ fn notify_display_change() {
     }
 }
 
+fn owner_command(msg: u32) -> Option<TrayEvent> {
+    match msg {
+        // DefWindowProc would destroy the owner before Tray::drop runs.
+        WM_CLOSE => Some(TrayEvent::Exit),
+        SHOW => Some(TrayEvent::Show),
+        _ => None,
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_SETTINGCHANGE {
         crate::theme::refresh_client_animations();
     }
-    if msg == WM_DPICHANGED && ICON_AVAILABLE.load(Ordering::Acquire) {
-        notify_icon(hwnd, NIM_MODIFY);
+    if msg == WM_DPICHANGED
+        && ICON_AVAILABLE.load(Ordering::Acquire)
+        && !refresh_icon(|action| notify_icon(hwnd, action))
+    {
+        publish_registration(false);
     }
     if unsafe { is_display_change(msg, wp, lp) } {
         notify_display_change();
@@ -179,24 +210,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     if msg == WM_DRAWITEM && lp != 0 && unsafe { crate::tray_menu::draw(lp) } {
         return 1;
     }
-    if msg == SHOW {
-        send(TrayEvent::Show);
+    if let Some(event) = owner_command(msg) {
+        send(event);
         return 0;
     }
     if TASKBAR_CREATED
         .get()
         .is_some_and(|message| message.get() == msg)
     {
-        let available = register_icon(hwnd);
-        ICON_AVAILABLE.store(available, Ordering::Release);
-        REGISTRATION_RESET.store(true, Ordering::Release);
-        if !available {
-            // Explorer may announce its taskbar before accepting icons. Keep a
-            // hidden application reachable while maintenance retries the icon.
-            if let Some(state) = native_state() {
-                reveal(&state, false);
-            }
-        }
+        publish_registration(register_icon(hwnd));
         return 0;
     }
     if msg == CALLBACK {
@@ -400,13 +422,21 @@ impl Tray {
     }
 
     pub fn maintain(&mut self) -> Option<TrayStatus> {
+        if self.registration.available
+            && self.registration.announced_available
+            && !REGISTRATION_RESET.load(Ordering::Acquire)
+        {
+            return None;
+        }
         let now = Instant::now();
         if REGISTRATION_RESET.swap(false, Ordering::AcqRel) {
             self.registration.reset(self.is_available(), now);
         }
-        let status = self.registration.maintain(now, || register_icon(self.hwnd));
-        ICON_AVAILABLE.store(self.registration.available, Ordering::Release);
-        status
+        self.registration.maintain(now, || {
+            let available = register_icon(self.hwnd);
+            ICON_AVAILABLE.store(available, Ordering::Release);
+            available
+        })
     }
 }
 impl Drop for Tray {
@@ -492,6 +522,30 @@ impl Drop for Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_close_requests_application_exit() {
+        assert!(matches!(owner_command(WM_CLOSE), Some(TrayEvent::Exit)));
+        assert!(matches!(owner_command(SHOW), Some(TrayEvent::Show)));
+        assert!(owner_command(WM_DESTROY).is_none());
+    }
+
+    #[test]
+    fn dpi_refresh_readds_only_a_missing_icon_and_reports_failure() {
+        for (success, expected) in [
+            (Some(NIM_MODIFY), vec![NIM_MODIFY]),
+            (Some(NIM_ADD), vec![NIM_MODIFY, NIM_ADD]),
+            (None, vec![NIM_MODIFY, NIM_ADD]),
+        ] {
+            let mut actions = Vec::new();
+            let available = refresh_icon(|action| {
+                actions.push(action);
+                Some(action) == success
+            });
+            assert_eq!(actions, expected);
+            assert_eq!(available, success.is_some());
+        }
+    }
 
     #[test]
     fn display_notifications_ignore_unrelated_usb_devices_and_accept_resume() {
